@@ -9,10 +9,10 @@
 export type SIEType = 1 | 2 | 3 | 4
 
 // Encoding types supported by SIE files
-export type SIEEncoding = 'cp437' | 'utf8'
+export type SIEEncoding = 'cp437' | 'utf8' | 'windows1252'
 
 // Import status
-export type SIEImportStatus = 'pending' | 'mapped' | 'completed' | 'failed'
+export type SIEImportStatus = 'pending' | 'mapped' | 'completed' | 'failed' | 'replaced'
 
 // Match type for account mapping
 export type AccountMatchType = 'exact' | 'name' | 'class' | 'manual' | 'bas_range'
@@ -26,9 +26,10 @@ export type ParseIssueSeverity = 'error' | 'warning' | 'info'
 export interface SIEHeader {
   // File metadata
   sieType: SIEType
+  flagga: number | null            // #FLAGGA (0 = not imported, 1 = already imported)
   program: string | null           // #PROGRAM
   programVersion: string | null
-  generatedDate: Date | null       // #GEN
+  generatedDate: string | null     // #GEN: "YYYY-MM-DD"
   format: string | null            // #FORMAT (PC8 = CP437)
 
   // Company info
@@ -39,6 +40,7 @@ export interface SIEHeader {
   // Fiscal year info
   fiscalYears: FiscalYearInfo[]    // #RAR
   currency: string                 // #VALUTA (default SEK)
+  kontoPlanType: string | null     // #KPTYP (e.g. 'BAS95', 'BAS96', 'EUBAS')
 }
 
 /**
@@ -46,8 +48,8 @@ export interface SIEHeader {
  */
 export interface FiscalYearInfo {
   yearIndex: number                // 0 = current, -1 = previous, etc.
-  start: Date
-  end: Date
+  start: string                    // "YYYY-MM-DD"
+  end: string                      // "YYYY-MM-DD"
 }
 
 /**
@@ -82,6 +84,27 @@ export interface SIETransactionLine {
   quantity?: number
   signature?: string
   objectId?: string
+  /** Object list ({dimNo "code" …}) as SIE dim number → object code. */
+  dimensions?: Record<string, string>
+}
+
+/**
+ * Dimension declaration from #DIM or #UNDERDIM
+ */
+export interface SIEDimension {
+  sieDimNo: number
+  name: string
+  /** Set when declared via #UNDERDIM: the parent dimension number. */
+  parentSieDimNo?: number
+}
+
+/**
+ * Dimension value from #OBJEKT
+ */
+export interface SIEDimensionValue {
+  sieDimNo: number
+  code: string
+  name: string
 }
 
 /**
@@ -125,6 +148,10 @@ export interface ParsedSIEFile {
   // Transactions (SIE4 only)
   vouchers: SIEVoucher[]
 
+  // Dimension registry records (#DIM / #UNDERDIM / #OBJEKT)
+  dimensions: SIEDimension[]
+  dimensionValues: SIEDimensionValue[]
+
   // Parse issues
   issues: ParseIssue[]
 
@@ -133,8 +160,8 @@ export interface ParsedSIEFile {
     totalAccounts: number
     totalVouchers: number
     totalTransactionLines: number
-    fiscalYearStart: Date | null
-    fiscalYearEnd: Date | null
+    fiscalYearStart: string | null   // "YYYY-MM-DD"
+    fiscalYearEnd: string | null     // "YYYY-MM-DD"
   }
 }
 
@@ -158,6 +185,11 @@ export interface AccountMapping {
   confidence: number               // 0-1
   matchType: AccountMatchType
   isOverride: boolean              // User manually set this
+  defaultVatTreatment?: import('@/lib/vat/account-vat-treatment').AccountVatTreatment | null
+  defaultVatRate?: number | null
+  vatTreatmentSuggested?: boolean
+  vatTreatmentReviewed?: boolean
+  requiresVatTreatmentReview?: boolean
 }
 
 /**
@@ -189,6 +221,9 @@ export interface SIEImport {
   fiscal_period_id: string | null
   opening_balance_entry_id: string | null
   imported_at: string | null
+  migration_documentation: MigrationDocumentation | null
+  file_storage_path: string | null
+  replaced_at: string | null
   created_at: string
   updated_at: string
 }
@@ -229,6 +264,71 @@ export interface ImportOptions {
 
   // Voucher series to use for imported entries
   voucherSeries?: string
+
+  // Voucher series for the opening-balance (Ingående balanser) entry.
+  // Defaults to a series the file's own vouchers do not use (see
+  // lib/import/opening-balance-defaults.ts) so the IB voucher never shifts
+  // the numbering of the file's series (issue #1882).
+  openingBalanceSeries?: string
+
+  // Opt-in: mark imported verifikat as "Inget underlag krävs" so a migration
+  // doesn't flood "Att hantera: saknade underlag". OFF by default.
+  markImportedNoDocRequired?: boolean
+}
+
+/**
+ * Structured import details for UI display.
+ * Provides machine-readable data so the UI can render proper explanations
+ * instead of parsing warning strings.
+ */
+export interface ImportResultDetails {
+  /** Fiscal year this import covers */
+  fiscalYear?: { start: string; end: string }
+
+  /** Breakdown of skipped vouchers by reason */
+  skippedVouchers?: {
+    unbalanced: number
+    unmapped: number
+    singleLine: number
+    empty: number
+    total: number
+  }
+
+  /** Opening balance imbalance info */
+  openingBalance?: {
+    /** SEK amount of the imbalance (0 if balanced) */
+    imbalance: number
+    /** Why the imbalance exists */
+    explanation: 'unallocated_result' | 'excluded_accounts' | 'rounding' | null
+    /** Account the difference was booked to */
+    bookedToAccount: string | null
+  }
+
+  /** Migration adjustment entry info */
+  migrationAdjustment?: {
+    created: boolean
+    accountsAdjusted: number
+  }
+
+  /**
+   * Non-latest fiscal years whose P&L doesn't net to zero — their result
+   * was never transferred to equity (omföring av årets resultat saknas).
+   * Each corrupts every later derived opening balance by exactly pl_net,
+   * which surfaces as a balansräkning differens. Structurally identical to
+   * UntransferredResult in @/types.
+   */
+  untransferredResults?: Array<{
+    fiscal_period_id: string
+    period_name: string
+    /** Class 3-8 net (credit-positive = profit), rounded to öre. */
+    pl_net: number
+  }>
+
+  /** Number of batches that needed retries (0 = clean run) */
+  retriedBatches: number
+
+  /** Number of batches that still failed after all retries */
+  failedBatches: number
 }
 
 /**
@@ -247,6 +347,38 @@ export interface ImportResult {
   // Issues
   errors: string[]
   warnings: string[]
+
+  // Structured details for UI (populated alongside warnings for backwards compat)
+  details?: ImportResultDetails
+
+  // If this import replaced a prior completed import for the same fiscal year
+  // (Fortnox re-sync flow), the prior import's id and the count of journal
+  // entries that were deleted as a result.
+  replacedPriorImport?: { importId: string; deletedEntries: number } | null
+
+  // If a prior-year backfill triggered IB resync on the immediately-following
+  // fiscal period (storno + recreate of its opening_balance entry), the
+  // details of what happened: populated only when the resync ran.
+  nextPeriodIBResync?: {
+    nextPeriodId: string
+    nextPeriodName: string
+    stornoEntryId: string
+    newOpeningBalanceEntryId: string
+  } | null
+
+  // If the next period's IB needed resync but we couldn't do it (locked,
+  // closed, or no existing IB), the human-readable reason.
+  nextPeriodIBResyncSkipped?: { reason: string; nextPeriodName: string } | null
+
+  // Populated when the file carried dimension data (#DIM/#OBJEKT/object
+  // lists): what landed in the registry and whether the import flipped
+  // company_settings.dimensions_enabled on (with a UI notice).
+  dimensionsImported?: {
+    dimensions: number
+    values: number
+    taggedLines: number
+    toggleEnabled: boolean
+  } | null
 }
 
 /**
@@ -258,8 +390,8 @@ export interface ImportPreview {
   orgNumber: string | null
 
   // Fiscal year
-  fiscalYearStart: Date | null
-  fiscalYearEnd: Date | null
+  fiscalYearStart: string | null   // "YYYY-MM-DD"
+  fiscalYearEnd: string | null     // "YYYY-MM-DD"
 
   // Statistics
   accountCount: number
@@ -284,8 +416,79 @@ export interface ImportPreview {
     lowConfidence: number
   }
 
+  // Source-system accounts excluded from import (e.g. Fortnox 0099)
+  excludedSystemAccounts: { number: string; name: string }[]
+
+  // Distinct voucher series used by the file's #VER records. Lets the
+  // wizard default the IB-voucher series to one that does not collide
+  // with the file's own numbering (issue #1882). Optional: previews built
+  // before this field existed lack it; consumers must treat absence as [].
+  voucherSeriesInFile?: string[]
+
   // Issues to review
   issues: ParseIssue[]
+}
+
+/**
+ * Structured systemdokumentation per BFNAR 2013:2 Chapter 9.
+ * Generated at the end of a SIE import and stored in sie_imports.migration_documentation.
+ */
+export interface MigrationDocumentation {
+  // Source system info
+  sourceSystem: string | null       // from #PROGRAM
+  sourceVersion: string | null
+  sieType: number
+  generatedDate: string | null      // from #GEN
+
+  // Import scope
+  fiscalYear: { start: string; end: string }
+  importedAt: string
+  importedBy: string                // user_id
+
+  // Account mapping
+  accountMappings: {
+    total: number
+    exact: number
+    basRange: number
+    manual: number
+    unmapped: number
+  }
+
+  // Chart-of-accounts renames applied from the file's #KONTO records
+  // (behandlingshistorik per BFNAR 2013:2, who/when is carried by
+  // importedBy/importedAt on this record). Absent when nothing was renamed
+  // and on imports recorded before this field existed.
+  accountRenames?: Array<{ accountNumber: string; from: string; to: string }>
+
+  // Voucher statistics
+  vouchers: {
+    total: number
+    imported: number
+    skippedUnbalanced: number
+    skippedUnmapped: number
+    skippedSingleLine: number
+    skippedEmpty: number
+  }
+
+  // Adjustments
+  openingBalanceRounding: number | null  // SEK amount if any
+  migrationAdjustment: {
+    created: boolean
+    deltaAccounts: number
+    entryId: string | null
+  }
+
+  // Voucher number mapping.
+  // Per-voucher series is preserved from the source SIE file (e.g., Fortnox uses
+  // B=kundfakturor, C=inbetalningar), so a single import may span multiple series
+  // and each series has its own independent target-number range.
+  voucherSeriesUsed: string[]
+  voucherNumberRanges: Array<{ series: string; from: number; to: number }>
+  voucherNumberMapping: Array<{
+    sourceId: string    // e.g. "B1"
+    series: string      // target series (same as source unless fallback applied)
+    targetNumber: number
+  }>
 }
 
 /**

@@ -21,11 +21,25 @@ import {
 } from '@/components/ui/select'
 import { Deadline, DeadlineType, DeadlinePriority } from '@/types'
 import { formatDateISO, DEADLINE_TYPE_LABELS, PRIORITY_LABELS } from '@/lib/calendar/utils'
+import { useCanWrite } from '@/lib/hooks/use-can-write'
+import { Lock } from 'lucide-react'
+
+/**
+ * Only the fields the form actually manages. Both API routes whitelist to
+ * this set; the form must never fabricate values for system fields (source,
+ * status, reminder_offsets, tax_*), or editing a system-generated tax
+ * deadline would depend on the server whitelist alone to avoid data loss.
+ */
+export type DeadlineFormValues = Pick<
+  Deadline,
+  'title' | 'due_date' | 'due_time' | 'deadline_type' | 'priority' | 'customer_id' | 'notes'
+>
 
 interface DeadlineFormProps {
   open: boolean
   onOpenChange: (open: boolean) => void
-  onSubmit: (data: Omit<Deadline, 'id' | 'user_id' | 'created_at' | 'updated_at'>) => Promise<void>
+  onSubmit: (data: DeadlineFormValues) => Promise<void>
+  onDelete?: (deadline: Partial<Deadline>) => void
   initialData?: Partial<Deadline>
   initialDate?: Date | null
   customers: { id: string; name: string }[]
@@ -35,10 +49,13 @@ export function DeadlineForm({
   open,
   onOpenChange,
   onSubmit,
+  onDelete,
   initialData,
   initialDate,
   customers,
 }: DeadlineFormProps) {
+  const { canWrite } = useCanWrite()
+  const [confirmDelete, setConfirmDelete] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
   const [formData, setFormData] = useState({
     title: '',
@@ -53,6 +70,7 @@ export function DeadlineForm({
   // Reset form when dialog opens with new data
   useEffect(() => {
     if (open) {
+      setConfirmDelete(false)
       if (initialData) {
         setFormData({
           title: initialData.title || '',
@@ -100,18 +118,6 @@ export function DeadlineForm({
         priority: formData.priority,
         customer_id: formData.customer_id || null,
         notes: formData.notes || null,
-        is_completed: initialData?.is_completed || false,
-        completed_at: initialData?.completed_at || null,
-        is_auto_generated: false,
-        // New tax deadline fields with defaults for user-created deadlines
-        tax_deadline_type: null,
-        tax_period: null,
-        source: 'user',
-        reminder_offsets: [14, 7, 1, 0],
-        status: 'upcoming',
-        status_changed_at: new Date().toISOString(),
-        linked_report_type: null,
-        linked_report_period: null,
       })
     } finally {
       setIsLoading(false)
@@ -148,7 +154,7 @@ export function DeadlineForm({
           </div>
 
           {/* Date and Time */}
-          <div className="grid gap-4 grid-cols-2">
+          <div className="grid gap-4 grid-cols-1 sm:grid-cols-2">
             <div className="space-y-2">
               <Label htmlFor="due_date">Datum *</Label>
               <Input
@@ -171,12 +177,12 @@ export function DeadlineForm({
           </div>
 
           {/* Type and Priority */}
-          <div className="grid gap-4 grid-cols-2">
+          <div className="grid gap-4 grid-cols-1 sm:grid-cols-2">
             <div className="space-y-2">
               <Label>Typ *</Label>
               <Select
                 value={formData.deadline_type}
-                onValueChange={(v) => updateField('deadline_type', v as DeadlineType)}
+                onValueChange={(v) => { if (v) updateField('deadline_type', v as DeadlineType) }}
               >
                 <SelectTrigger>
                   <SelectValue />
@@ -194,7 +200,7 @@ export function DeadlineForm({
               <Label>Prioritet</Label>
               <Select
                 value={formData.priority}
-                onValueChange={(v) => updateField('priority', v as DeadlinePriority)}
+                onValueChange={(v) => { if (v) updateField('priority', v as DeadlinePriority) }}
               >
                 <SelectTrigger>
                   <SelectValue />
@@ -215,14 +221,14 @@ export function DeadlineForm({
             <div className="space-y-2">
               <Label>Kund (valfritt)</Label>
               <Select
-                value={formData.customer_id}
-                onValueChange={(v) => updateField('customer_id', v)}
+                value={formData.customer_id || 'none'}
+                onValueChange={(v) => { if (v) updateField('customer_id', v === 'none' ? '' : v) }}
               >
                 <SelectTrigger>
                   <SelectValue placeholder="Välj kund..." />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="">Ingen kund</SelectItem>
+                  <SelectItem value="none">Ingen kund</SelectItem>
                   {customers.map((customer) => (
                     <SelectItem key={customer.id} value={customer.id}>
                       {customer.name}
@@ -245,17 +251,66 @@ export function DeadlineForm({
             />
           </div>
 
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => onOpenChange(false)}
-            >
-              Avbryt
-            </Button>
-            <Button type="submit" disabled={isLoading || !formData.title}>
-              {isLoading ? 'Sparar...' : initialData?.id ? 'Spara' : 'Skapa'}
-            </Button>
+          <DialogFooter className="flex-row justify-between sm:justify-between gap-2">
+            {/* Delete (only when editing an existing deadline) */}
+            {initialData?.id && onDelete ? (
+              <div className="flex items-center gap-2">
+                {confirmDelete ? (
+                  <>
+                    <span className="text-sm text-muted-foreground mr-1">Ta bort?</span>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setConfirmDelete(false)}
+                    >
+                      Avbryt
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="destructive"
+                      size="sm"
+                      onClick={() => {
+                        onDelete(initialData)
+                        onOpenChange(false)
+                      }}
+                    >
+                      Ta bort
+                    </Button>
+                  </>
+                ) : (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="text-destructive hover:text-destructive hover:bg-destructive/10"
+                    onClick={() => setConfirmDelete(true)}
+                  >
+                    Ta bort
+                  </Button>
+                )}
+              </div>
+            ) : (
+              <div />
+            )}
+
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => onOpenChange(false)}
+              >
+                Avbryt
+              </Button>
+              <Button
+                type="submit"
+                disabled={isLoading || !formData.title || !canWrite}
+                title={!canWrite ? 'Du har endast läsbehörighet i detta företag' : undefined}
+              >
+                {!canWrite && <Lock className="mr-2 h-4 w-4" />}
+                {isLoading ? 'Sparar...' : initialData?.id ? 'Spara' : 'Skapa'}
+              </Button>
+            </div>
           </DialogFooter>
         </form>
       </DialogContent>

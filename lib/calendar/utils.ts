@@ -131,13 +131,24 @@ export function groupDeadlinesByDate(deadlines: Deadline[]): Map<string, Deadlin
   return grouped
 }
 
+/**
+ * SEK value of an invoice for aggregation, or null when it cannot be known:
+ * total_sek stays NULL when the Riksbanken rate fetch failed at creation, and
+ * falling back to the raw foreign total would add EUR into SEK sums. Callers
+ * skip null and surface the count instead of silently mixing currencies.
+ */
+export function invoiceSekAmount(invoice: Invoice): number | null {
+  if (invoice.total_sek != null) return invoice.total_sek
+  return !invoice.currency || invoice.currency === 'SEK' ? invoice.total : null
+}
+
 // Create PaymentCalendarDay from invoices for a specific date
 export function createPaymentCalendarDay(date: string, invoices: Invoice[]): PaymentCalendarDay {
   const dayInvoices = invoices.filter(inv => inv.due_date === date)
   const overdueCount = dayInvoices.filter(isInvoiceOverdue).length
   const totalExpected = dayInvoices
     .filter(inv => inv.status !== 'paid' && inv.status !== 'cancelled' && inv.status !== 'credited')
-    .reduce((sum, inv) => sum + (inv.total_sek || inv.total), 0)
+    .reduce((sum, inv) => sum + (invoiceSekAmount(inv) ?? 0), 0)
 
   return {
     date,
@@ -171,6 +182,8 @@ export interface PeriodSummary {
   overdueCount: number
   pendingCount: number
   paidCount: number
+  /** Non-SEK invoices without a stored SEK conversion, excluded from the totals. */
+  unconvertedCount: number
 }
 
 export function calculatePeriodSummary(invoices: Invoice[]): PeriodSummary {
@@ -180,19 +193,21 @@ export function calculatePeriodSummary(invoices: Invoice[]): PeriodSummary {
   let overdueCount = 0
   let pendingCount = 0
   let paidCount = 0
+  let unconvertedCount = 0
 
   for (const invoice of invoices) {
-    const amount = invoice.total_sek || invoice.total
+    const amount = invoiceSekAmount(invoice)
+    if (amount == null) unconvertedCount++
 
     if (invoice.status === 'paid') {
-      totalPaid += amount
+      totalPaid += amount ?? 0
       paidCount++
     } else if (invoice.status !== 'cancelled' && invoice.status !== 'credited') {
-      totalExpected += amount
+      totalExpected += amount ?? 0
       pendingCount++
 
       if (isInvoiceOverdue(invoice)) {
-        totalOverdue += amount
+        totalOverdue += amount ?? 0
         overdueCount++
       }
     }
@@ -204,7 +219,8 @@ export function calculatePeriodSummary(invoices: Invoice[]): PeriodSummary {
     totalPaid,
     overdueCount,
     pendingCount,
-    paidCount
+    paidCount,
+    unconvertedCount
   }
 }
 
@@ -242,9 +258,9 @@ export const PRIORITY_LABELS: Record<string, string> = {
 
 // Priority colors for styling
 export const PRIORITY_COLORS: Record<string, { bg: string; text: string; border: string }> = {
-  critical: { bg: 'bg-red-50', text: 'text-red-700', border: 'border-red-200' },
-  important: { bg: 'bg-orange-50', text: 'text-orange-700', border: 'border-orange-200' },
-  normal: { bg: 'bg-gray-50', text: 'text-gray-700', border: 'border-gray-200' }
+  critical: { bg: 'bg-red-50 dark:bg-red-950/40', text: 'text-red-700 dark:text-red-400', border: 'border-red-200 dark:border-red-800/50' },
+  important: { bg: 'bg-orange-50 dark:bg-orange-950/40', text: 'text-orange-700 dark:text-orange-400', border: 'border-orange-200 dark:border-orange-800/50' },
+  normal: { bg: 'bg-gray-50 dark:bg-gray-800/40', text: 'text-gray-700 dark:text-gray-300', border: 'border-gray-200 dark:border-gray-700/50' }
 }
 
 // ============================================================
@@ -265,12 +281,12 @@ export const STATUS_LABELS: Record<DeadlineStatus, string> = {
 
 // Status colors for styling
 export const STATUS_COLORS: Record<DeadlineStatus, { bg: string; text: string; border: string; dot: string }> = {
-  upcoming: { bg: 'bg-blue-50', text: 'text-blue-700', border: 'border-blue-200', dot: 'bg-blue-500' },
-  action_needed: { bg: 'bg-orange-50', text: 'text-orange-700', border: 'border-orange-200', dot: 'bg-orange-500' },
-  in_progress: { bg: 'bg-yellow-50', text: 'text-yellow-700', border: 'border-yellow-200', dot: 'bg-yellow-500' },
-  submitted: { bg: 'bg-purple-50', text: 'text-purple-700', border: 'border-purple-200', dot: 'bg-purple-500' },
-  confirmed: { bg: 'bg-green-50', text: 'text-green-700', border: 'border-green-200', dot: 'bg-green-500' },
-  overdue: { bg: 'bg-red-50', text: 'text-red-700', border: 'border-red-200', dot: 'bg-red-500' }
+  upcoming: { bg: 'bg-primary/5', text: 'text-foreground', border: 'border-primary/20', dot: 'bg-primary' },
+  action_needed: { bg: 'bg-warning/10', text: 'text-warning-foreground', border: 'border-warning/30', dot: 'bg-warning' },
+  in_progress: { bg: 'bg-warning/5', text: 'text-warning-foreground', border: 'border-warning/20', dot: 'bg-warning' },
+  submitted: { bg: 'bg-primary/5', text: 'text-foreground', border: 'border-primary/20', dot: 'bg-primary' },
+  confirmed: { bg: 'bg-success/10', text: 'text-success', border: 'border-success/30', dot: 'bg-success' },
+  overdue: { bg: 'bg-destructive/5', text: 'text-destructive', border: 'border-destructive/30', dot: 'bg-destructive' }
 }
 
 // Get deadlines needing attention (action_needed or overdue)

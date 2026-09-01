@@ -1,8 +1,10 @@
 'use client'
 
+import { useState } from 'react'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { formatCurrency } from '@/lib/utils'
 import {
   Building2,
@@ -13,6 +15,7 @@ import {
   XCircle,
   ArrowRight,
   BarChart3,
+  Info,
 } from 'lucide-react'
 import type { ImportPreview, ParseIssue } from '@/lib/import/types'
 
@@ -38,9 +41,20 @@ export default function SIEPreviewStep({
   const errors = issues.filter((i) => i.severity === 'error')
   const warnings = issues.filter((i) => i.severity === 'warning')
 
+  // Opening-balance imbalance. The importer plugs any diff > 0.01 to 2099, but a
+  // diff under ~1 SEK is genuine öresavrundning. Anything larger is a real
+  // imbalance (incomplete export: missing liabilities / unappropriated prior-year
+  // result) that would silently book a bogus amount to 2099. Mirrors the importer's
+  // own `fileImbalance > 1.00` "serious" threshold (lib/import/sie-import.ts).
+  const ibDiff = Math.round((preview.trialBalance.totalDebit - preview.trialBalance.totalCredit) * 100) / 100
+  const significantImbalance = !preview.trialBalance.isBalanced && Math.abs(ibDiff) > 1
+  const [ackImbalance, setAckImbalance] = useState(false)
+
   // Only block on actual parsing errors, not unmapped accounts
-  // (users need to proceed to mapping step to fix unmapped accounts)
+  // (users need to proceed to mapping step to fix unmapped accounts).
+  // A significant IB imbalance is a soft block: the user must acknowledge it.
   const hasBlockingErrors = errors.length > 0
+  const blockContinue = hasBlockingErrors || (significantImbalance && !ackImbalance)
 
   return (
     <div className="space-y-6">
@@ -80,18 +94,14 @@ export default function SIEPreviewStep({
             <div>
               <p className="text-sm text-muted-foreground">Start</p>
               <p className="font-medium">
-                {preview.fiscalYearStart
-                  ? new Date(preview.fiscalYearStart).toLocaleDateString('sv-SE')
-                  : 'Okänt'}
+                {preview.fiscalYearStart ?? 'Okänt'}
               </p>
             </div>
             <ArrowRight className="h-4 w-4 text-muted-foreground" />
             <div>
               <p className="text-sm text-muted-foreground">Slut</p>
               <p className="font-medium">
-                {preview.fiscalYearEnd
-                  ? new Date(preview.fiscalYearEnd).toLocaleDateString('sv-SE')
-                  : 'Okänt'}
+                {preview.fiscalYearEnd ?? 'Okänt'}
               </p>
             </div>
           </div>
@@ -99,14 +109,14 @@ export default function SIEPreviewStep({
       </Card>
 
       {/* Statistics */}
-      <div className="grid gap-4 md:grid-cols-4">
+      <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
         <Card>
           <CardContent className="pt-6">
             <div className="flex items-center gap-2 text-muted-foreground mb-1">
               <FileText className="h-4 w-4" />
               <span className="text-sm">Konton</span>
             </div>
-            <p className="text-2xl font-bold">{preview.accountCount}</p>
+            <p className="text-2xl font-display tabular-nums">{preview.accountCount}</p>
           </CardContent>
         </Card>
 
@@ -116,7 +126,7 @@ export default function SIEPreviewStep({
               <BarChart3 className="h-4 w-4" />
               <span className="text-sm">Verifikationer</span>
             </div>
-            <p className="text-2xl font-bold">{preview.voucherCount}</p>
+            <p className="text-2xl font-display tabular-nums">{preview.voucherCount}</p>
           </CardContent>
         </Card>
 
@@ -125,7 +135,7 @@ export default function SIEPreviewStep({
             <div className="flex items-center gap-2 text-muted-foreground mb-1">
               <span className="text-sm">Transaktionsrader</span>
             </div>
-            <p className="text-2xl font-bold">{preview.transactionLineCount}</p>
+            <p className="text-2xl font-display tabular-nums">{preview.transactionLineCount}</p>
           </CardContent>
         </Card>
 
@@ -134,13 +144,13 @@ export default function SIEPreviewStep({
             <div className="flex items-center gap-2 text-muted-foreground mb-1">
               <span className="text-sm">IB Summa</span>
             </div>
-            <p className="text-2xl font-bold">{formatCurrency(preview.openingBalanceTotal)}</p>
+            <p className="text-2xl font-display tabular-nums">{formatCurrency(preview.openingBalanceTotal)}</p>
           </CardContent>
         </Card>
       </div>
 
       {/* Trial balance check */}
-      <Card className={preview.trialBalance.isBalanced ? 'border-success/50' : 'border-warning/50'}>
+      <Card className={preview.trialBalance.isBalanced ? 'border-success/50' : 'border-border'}>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
             {preview.trialBalance.isBalanced ? (
@@ -164,14 +174,45 @@ export default function SIEPreviewStep({
             <div>
               <p className="text-sm text-muted-foreground">Status</p>
               {preview.trialBalance.isBalanced ? (
-                <Badge variant="default" className="bg-success">Balanserar</Badge>
+                <Badge variant="success">Balanserar</Badge>
               ) : (
                 <Badge variant="secondary">
-                  Diff: {formatCurrency(preview.trialBalance.totalDebit - preview.trialBalance.totalCredit)}
+                  Diff: {formatCurrency(ibDiff)}
                 </Badge>
               )}
             </div>
           </div>
+
+          {/* Significant imbalance: explain + require acknowledgement before continuing */}
+          {significantImbalance && (
+            <div className="mt-4 space-y-3 rounded-lg border border-border bg-muted/30 px-4 py-3">
+              <div className="flex items-start gap-2 text-sm">
+                <AlertCircle className="h-4 w-4 text-warning mt-0.5 flex-shrink-0" />
+                <div className="space-y-1">
+                  <p className="font-medium text-warning">
+                    Ingående balanser balanserar inte ({formatCurrency(Math.abs(ibDiff))})
+                  </p>
+                  <p className="text-muted-foreground">
+                    Det betyder oftast att exporten från ditt bokföringssystem är ofullständig:
+                    t.ex. att skulder saknas eller att föregående års resultat inte är disponerat.
+                    Om du fortsätter bokförs differensen på konto 2099 (Årets resultat), vilket
+                    nästan alltid blir fel. Vi rekommenderar att du rättar exporten i källsystemet
+                    och laddar upp filen på nytt.
+                  </p>
+                </div>
+              </div>
+              <label className="flex items-start gap-2 text-sm cursor-pointer">
+                <Checkbox
+                  checked={ackImbalance}
+                  onCheckedChange={(v) => setAckImbalance(v === true)}
+                  className="mt-0.5"
+                />
+                <span className="text-muted-foreground">
+                  Jag förstår att differensen bokförs på 2099 och vill fortsätta ändå.
+                </span>
+              </label>
+            </div>
+          )}
         </CardContent>
       </Card>
 
@@ -181,7 +222,7 @@ export default function SIEPreviewStep({
           preview.mappingStatus.unmapped > 0
             ? 'border-destructive/50'
             : preview.mappingStatus.lowConfidence > 0
-            ? 'border-warning/50'
+            ? 'border-border'
             : 'border-success/50'
         }
       >
@@ -201,7 +242,7 @@ export default function SIEPreviewStep({
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <div className="grid gap-4 md:grid-cols-4">
+          <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
             <div>
               <p className="text-sm text-muted-foreground">Totalt</p>
               <p className="font-medium">{preview.mappingStatus.total}</p>
@@ -226,8 +267,18 @@ export default function SIEPreviewStep({
         </CardContent>
       </Card>
 
+      {/* Excluded system accounts info */}
+      {preview.excludedSystemAccounts.length > 0 && (
+        <div className="flex items-start gap-2 rounded-lg border bg-muted/50 px-4 py-3 text-sm text-muted-foreground">
+          <Info className="h-4 w-4 mt-0.5 flex-shrink-0" />
+          <span>
+            {preview.excludedSystemAccounts.length} internt systemkonto från källsystemet exkluderades ({preview.excludedSystemAccounts.map((a) => a.number).join(', ')}), inte bokföringskonton
+          </span>
+        </div>
+      )}
+
       {/* Create missing accounts */}
-      {missingAccounts.length > 0 && (
+      {missingAccounts.length > 0 ? (
         <Card className="border-primary/50">
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
@@ -235,8 +286,8 @@ export default function SIEPreviewStep({
               Skapa saknade konton
             </CardTitle>
             <CardDescription>
-              {missingAccounts.length} konton från SIE-filen finns inte i din kontoplan.
-              Du kan skapa dem automatiskt för att behålla samma kontostruktur som i ditt gamla system.
+              {missingAccounts.length} konton från SIE-filen finns inte i din kontoplan ännu.
+              Klicka nedan för att skapa dem: de kopplas sedan automatiskt i nästa steg.
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -268,33 +319,62 @@ export default function SIEPreviewStep({
             </div>
           </CardContent>
         </Card>
+      ) : preview.mappingStatus.mapped === preview.mappingStatus.total && preview.mappingStatus.total > 0 && (
+        <div className="flex items-center gap-2 rounded-lg border border-success/50 bg-success/5 px-4 py-3 text-sm">
+          <CheckCircle className="h-4 w-4 text-success flex-shrink-0" />
+          <span>Alla konton skapade och automatiskt kopplade</span>
+        </div>
       )}
 
-      {/* Issues */}
-      {(errors.length > 0 || warnings.length > 0) && (
-        <Card className={errors.length > 0 ? 'border-destructive/50' : 'border-warning/50'}>
+      {/* Errors */}
+      {errors.length > 0 && (
+        <Card className="border-destructive/50">
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              {errors.length > 0 ? (
-                <XCircle className="h-5 w-5 text-destructive" />
-              ) : (
-                <AlertCircle className="h-5 w-5 text-warning" />
-              )}
-              {errors.length > 0 ? 'Fel' : 'Varningar'}
+              <XCircle className="h-5 w-5 text-destructive" />
+              Tolkningsfel ({errors.length})
             </CardTitle>
+            <CardDescription>
+              Dessa fel hittades under tolkningen av SIE-filen och kan påverka importresultatet.
+            </CardDescription>
           </CardHeader>
           <CardContent>
             <div className="space-y-2 max-h-48 overflow-y-auto">
               {errors.map((issue, i) => (
                 <div key={`error-${i}`} className="text-sm flex gap-2 text-destructive">
                   <XCircle className="h-4 w-4 flex-shrink-0 mt-0.5" />
-                  <span>Rad {issue.line}: {issue.message}</span>
+                  <span>
+                    <span className="font-mono text-xs opacity-70">Rad {issue.line}</span>{' '}
+                    {issue.message}
+                  </span>
                 </div>
               ))}
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Warnings */}
+      {warnings.length > 0 && (
+        <Card className="border-border">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <AlertCircle className="h-5 w-5 text-warning" />
+              Varningar ({warnings.length})
+            </CardTitle>
+            <CardDescription>
+              Dessa varningar blockerar inte importen men bör granskas.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="space-y-2 max-h-48 overflow-y-auto">
               {warnings.map((issue, i) => (
                 <div key={`warning-${i}`} className="text-sm flex gap-2 text-warning">
                   <AlertCircle className="h-4 w-4 flex-shrink-0 mt-0.5" />
-                  <span>Rad {issue.line}: {issue.message}</span>
+                  <span>
+                    <span className="font-mono text-xs opacity-70">Rad {issue.line}</span>{' '}
+                    {issue.message}
+                  </span>
                 </div>
               ))}
             </div>
@@ -303,11 +383,11 @@ export default function SIEPreviewStep({
       )}
 
       {/* Actions */}
-      <div className="flex justify-between">
-        <Button variant="outline" onClick={onBack}>
+      <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-between">
+        <Button variant="outline" className="min-h-11" onClick={onBack}>
           Tillbaka
         </Button>
-        <Button onClick={onContinue} disabled={hasBlockingErrors}>
+        <Button className="min-h-11" onClick={onContinue} disabled={blockContinue}>
           {preview.mappingStatus.lowConfidence > 0 || preview.mappingStatus.unmapped > 0
             ? 'Granska mappningar'
             : 'Fortsätt'}

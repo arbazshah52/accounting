@@ -1,71 +1,78 @@
-import { createClient } from '@/lib/supabase/server'
 import { NextResponse } from 'next/server'
+import { withRouteContext } from '@/lib/api/with-route-context'
+import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 
 /**
  * GET /api/import/sie/[id]
  * Get details of a specific SIE import
  */
-export async function GET(
-  request: Request,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  const supabase = await createClient()
-  const { id } = await params
+export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
+  'sie_import.get',
+  async (_request, { supabase, companyId }, { params }) => {
+    const { id } = await params
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser()
+    const { data, error } = await supabase
+      .from('sie_imports')
+      .select('*')
+      .eq('id', id)
+      .eq('company_id', companyId)
+      .single()
 
-  if (!user) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  }
+    if (error) {
+      return NextResponse.json({ error: getUserErrorMessage(error) }, { status: 500 })
+    }
 
-  const { data, error } = await supabase
-    .from('sie_imports')
-    .select('*')
-    .eq('id', id)
-    .eq('user_id', user.id)
-    .single()
+    if (!data) {
+      return NextResponse.json({ error: 'Import not found' }, { status: 404 })
+    }
 
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 })
-  }
-
-  if (!data) {
-    return NextResponse.json({ error: 'Import not found' }, { status: 404 })
-  }
-
-  return NextResponse.json({ data })
-}
+    return NextResponse.json({ data })
+  },
+)
 
 /**
  * DELETE /api/import/sie/[id]
- * Delete an import record (does not delete created journal entries)
+ * Delete an import record.
+ *
+ * Only failed or pending imports can be deleted. Completed imports have created
+ * journal entries that are part of räkenskapsinformation: deleting the metadata
+ * without reversing entries would leave orphaned bookkeeping data, and deleting
+ * both is prohibited under BFL 7 kap (7-year retention).
  */
-export async function DELETE(
-  request: Request,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  const supabase = await createClient()
-  const { id } = await params
+export const DELETE = withRouteContext<{ params: Promise<{ id: string }> }>(
+  'sie_import.delete',
+  async (_request, { supabase, companyId }, { params }) => {
+    const { id } = await params
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser()
+    // Check current status before deleting
+    const { data: importRecord } = await supabase
+      .from('sie_imports')
+      .select('status')
+      .eq('id', id)
+      .eq('company_id', companyId)
+      .single()
 
-  if (!user) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  }
+    if (!importRecord) {
+      return NextResponse.json({ error: 'Import not found' }, { status: 404 })
+    }
 
-  const { error } = await supabase
-    .from('sie_imports')
-    .delete()
-    .eq('id', id)
-    .eq('user_id', user.id)
+    if (importRecord.status === 'completed') {
+      return NextResponse.json({
+        error: 'Slutförd import kan inte raderas. Importerade verifikationer ingår i räkenskapsinformationen (BFL 7 kap).',
+      }, { status: 403 })
+    }
 
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 })
-  }
+    const { error } = await supabase
+      .from('sie_imports')
+      .delete()
+      .eq('id', id)
+      .eq('company_id', companyId)
 
-  return NextResponse.json({ success: true })
-}
+    if (error) {
+      return NextResponse.json({ error: getUserErrorMessage(error) }, { status: 500 })
+    }
+
+    return NextResponse.json({ success: true })
+  },
+  { requireWrite: true },
+)

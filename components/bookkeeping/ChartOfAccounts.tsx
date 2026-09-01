@@ -1,9 +1,11 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
+import { guardBrowserWrite } from '@/lib/company/tab-guard'
+import { useAccounts } from '@/lib/reference-data/hooks'
+import { invalidateReferenceData } from '@/lib/reference-data/invalidate'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ChevronDown, ChevronRight, Search } from 'lucide-react'
@@ -22,25 +24,17 @@ const CLASS_LABELS: Record<number, string> = {
 }
 
 export default function ChartOfAccounts() {
-  const [accounts, setAccounts] = useState<BASAccount[]>([])
-  const [loading, setLoading] = useState(true)
+  // Session-cached chart (lib/reference-data), shared with every picker.
+  const { accounts, isLoading: loading } = useAccounts()
   const [expandedClasses, setExpandedClasses] = useState<Set<number>>(new Set())
   const [searchQuery, setSearchQuery] = useState('')
   const [editingSRU, setEditingSRU] = useState<string | null>(null)
   const [sruValue, setSruValue] = useState('')
 
-  useEffect(() => {
-    fetchAccounts()
-  }, [])
-
-  async function fetchAccounts() {
-    const res = await fetch('/api/bookkeeping/accounts')
-    const { data } = await res.json()
-    setAccounts(data || [])
-    setLoading(false)
-  }
-
   async function updateSRUCode(accountId: string, newSruCode: string) {
+    // Cross-tab guard (WL-09): browser-direct Supabase write, outside the
+    // patched-fetch seam. The blocking dialog is the user feedback.
+    if (!guardBrowserWrite()) return
     const supabase = createClient()
     const trimmed = newSruCode.trim() || null
     await supabase
@@ -48,9 +42,8 @@ export default function ChartOfAccounts() {
       .update({ sru_code: trimmed })
       .eq('id', accountId)
 
-    setAccounts((prev) =>
-      prev.map((a) => (a.id === accountId ? { ...a, sru_code: trimmed } : a))
-    )
+    // Refresh the shared chart so this list and every picker show the code.
+    await invalidateReferenceData('ref:accounts')
     setEditingSRU(null)
   }
 
@@ -127,15 +120,15 @@ export default function ChartOfAccounts() {
                     <span className="font-semibold">
                       Klass {cls}: {CLASS_LABELS[classNum] || ''}
                     </span>
-                    <Badge variant="secondary">{classAccounts.length} konton</Badge>
+                    <span className="text-sm text-muted-foreground">{classAccounts.length} konton</span>
                   </div>
                 </button>
 
                 {isExpanded && (
                   <CardContent className="pt-0 pb-4">
                     <table className="w-full text-sm">
-                      <thead>
-                        <tr className="border-b text-left text-muted-foreground">
+                      <thead className="[&_th]:font-medium [&_th]:text-[11px] [&_th]:uppercase [&_th]:tracking-wider [&_th]:text-muted-foreground">
+                        <tr className="border-b text-left">
                           <th className="py-2 w-24">Konto</th>
                           <th className="py-2">Namn</th>
                           <th className="py-2 w-20 text-center">SRU</th>
@@ -175,22 +168,20 @@ export default function ChartOfAccounts() {
                                     setSruValue(account.sru_code || '')
                                   }}
                                 >
-                                  {account.sru_code || '—'}
+                                  {account.sru_code || '-'}
                                 </button>
                               )}
                             </td>
-                            <td className="py-2 text-center">
-                              <Badge variant="outline" className="text-xs">
-                                {account.account_type === 'asset'
-                                  ? 'Tillgång'
-                                  : account.account_type === 'liability'
-                                    ? 'Skuld'
-                                    : account.account_type === 'equity'
-                                      ? 'EK'
-                                      : account.account_type === 'revenue'
-                                        ? 'Intäkt'
-                                        : 'Kostnad'}
-                              </Badge>
+                            <td className="py-2 text-center text-xs text-muted-foreground">
+                              {account.account_type === 'asset'
+                                ? 'Tillgång'
+                                : account.account_type === 'liability'
+                                  ? 'Skuld'
+                                  : account.account_type === 'equity'
+                                    ? 'EK'
+                                    : account.account_type === 'revenue'
+                                      ? 'Intäkt'
+                                      : 'Kostnad'}
                             </td>
                             <td className="py-2 text-center text-xs text-muted-foreground">
                               {account.normal_balance === 'debit' ? 'Debet' : 'Kredit'}

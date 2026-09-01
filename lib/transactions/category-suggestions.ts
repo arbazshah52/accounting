@@ -1,15 +1,27 @@
 import { suggestCategory } from '@/lib/tax/expense-warnings'
 import { getExpenseAccountForCategory } from '@/lib/bookkeeping/category-mapping'
-import { findMatchingTemplates, type TemplateMatch } from '@/lib/bookkeeping/booking-templates'
-import { extensionRegistry } from '@/lib/extensions/registry'
-import type { Transaction, TransactionCategory, EntityType, MappingRule } from '@/types'
+import {
+  normalizeCounterpartyName,
+  formatCounterpartyName,
+  toCounterpartyTemplateId,
+} from '@/lib/bookkeeping/counterparty-templates'
+import { findMatchingTemplates, getTemplateById, type TemplateMatch } from '@/lib/bookkeeping/booking-templates'
+import type {
+  Transaction,
+  TransactionCategory,
+  EntityType,
+  MappingRule,
+  LinePatternEntry,
+  VatTreatment,
+  CategorizationTemplate,
+} from '@/types'
 
 export interface SuggestedCategory {
   category: TransactionCategory
   label: string
   account: string | null
   confidence: number
-  source: 'mapping_rule' | 'pattern' | 'history' | 'ai'
+  source: 'mapping_rule' | 'pattern' | 'history'
   match_reason?: string
 }
 
@@ -35,13 +47,75 @@ const CATEGORY_LABELS: Record<string, string> = {
 }
 
 /**
- * Get suggested categories for a transaction
- * Combines mapping rules, pattern matching, and user history
+ * Counterparty-keyed history: normalized merchant name -> category counts.
+ * Built once per request from the caller's recent categorized transactions.
+ */
+export type MerchantHistoryMap = Map<string, Record<string, number>>
+
+/**
+ * History keys share the counterparty-template normalization so card
+ * descriptors ("ANTHROPIC* CLAUDE SUB SAN FRANCISCO") and clean merchant
+ * names ("Anthropic") aggregate under one key. merchant_name is null on card
+ * purchases (bank feeds only carry counterparty names for transfers), so the
+ * descriptor is the fallback identity: without it, card merchants have no
+ * history at all and every recurring foreign SaaS line reads as no-signal.
+ * Callers pass `original_description ?? description`: the raw bank descriptor
+ * is the stable anchor, `description` is a user-editable working title that
+ * would sever the link on rename.
+ */
+function normalizeMerchantKey(
+  merchantName: string | null | undefined,
+  descriptor?: string | null,
+): string {
+  const raw = (merchantName ?? '').trim() || (descriptor ?? '').trim()
+  return raw ? normalizeCounterpartyName(raw) : ''
+}
+
+export function buildMerchantHistory(
+  rows: Array<{
+    merchant_name: string | null
+    description?: string | null
+    original_description?: string | null
+    category: string | null
+  }>,
+): MerchantHistoryMap {
+  const map: MerchantHistoryMap = new Map()
+  for (const row of rows) {
+    const key = normalizeMerchantKey(
+      row.merchant_name,
+      row.original_description ?? row.description,
+    )
+    if (!key || !row.category) continue
+    const bucket = map.get(key) ?? {}
+    bucket[row.category] = (bucket[row.category] || 0) + 1
+    map.set(key, bucket)
+  }
+  return map
+}
+
+export function merchantHistoryFor(
+  map: MerchantHistoryMap,
+  merchantName: string | null | undefined,
+  descriptor?: string | null,
+): Record<string, number> {
+  const key = normalizeMerchantKey(merchantName, descriptor)
+  return key ? (map.get(key) ?? {}) : {}
+}
+
+/**
+ * Get suggested categories for a transaction.
+ * Combines mapping rules, pattern matching, and counterparty history.
+ *
+ * merchantHistory is the category history FOR THIS TRANSACTION'S counterparty
+ * (see buildMerchantHistory/merchantHistoryFor): never a company-wide
+ * frequency map. Global padding produced identical ~0.5 four-way spreads on
+ * every transaction, which agents correctly read as no signal
+ * (mcp_optimization_plan P2-1); an empty result is the honest answer.
  */
 export function getSuggestedCategories(
   transaction: Transaction,
   mappingRules: MappingRule[],
-  categoryHistory: Record<string, number>
+  merchantHistory: Record<string, number>
 ): SuggestedCategory[] {
   const suggestions: SuggestedCategory[] = []
   const seen = new Set<string>()
@@ -73,9 +147,14 @@ export function getSuggestedCategories(
     }
 
     if (matches && rule.debit_account && !rule.default_private) {
-      // Reverse-lookup: find category from debit account
-      const category = accountToCategory(rule.debit_account, transaction.amount)
-      if (category && !seen.has(category)) {
+      // Reverse-lookup: find category from debit account. A rule booking on
+      // an account outside the fixed maps (company-custom accounts like VMB)
+      // must still surface: the account itself is the signal, and callers
+      // reach it via account_override. Fall back to the direction's generic
+      // category instead of silently dropping the rule.
+      const mapped = accountToCategory(rule.debit_account, transaction.amount)
+      const category = mapped ?? (transaction.amount < 0 ? 'expense_other' : 'income_other')
+      if (!seen.has(category)) {
         seen.add(category)
         const suggestion: SuggestedCategory = {
           category: category as TransactionCategory,
@@ -84,8 +163,15 @@ export function getSuggestedCategories(
           confidence: rule.confidence_score || 0.8,
           source: 'mapping_rule',
         }
+        const reasons: string[] = []
         if (rule.source === 'user_description' && rule.user_description) {
-          suggestion.match_reason = `Matchad på din beskrivning: ${rule.user_description}`
+          reasons.push(`Matchad på din beskrivning: ${rule.user_description}`)
+        }
+        if (!mapped) {
+          reasons.push(`Regeln bokför på konto ${rule.debit_account} (utanför standardkategorierna)`)
+        }
+        if (reasons.length > 0) {
+          suggestion.match_reason = reasons.join('. ')
         }
         suggestions.push(suggestion)
       }
@@ -105,8 +191,9 @@ export function getSuggestedCategories(
     })
   }
 
-  // 3. User history (most commonly used categories)
-  const historyEntries = Object.entries(categoryHistory)
+  // 3. Counterparty history: categories this merchant was booked as before.
+  // Confidence scales with occurrences and the reason carries provenance.
+  const historyEntries = Object.entries(merchantHistory)
     .sort(([, a], [, b]) => b - a)
     .filter(([cat]) => !seen.has(cat))
 
@@ -121,8 +208,11 @@ export function getSuggestedCategories(
       category: cat as TransactionCategory,
       label: CATEGORY_LABELS[cat] || cat,
       account: getExpenseAccountForCategory(cat as TransactionCategory),
-      confidence: Math.min(0.5, count / 20),
+      // 1 previous booking -> 0.56, capped at 0.85 (history informs, a human
+      // or counterparty template confirms).
+      confidence: Math.min(0.85, 0.5 + count * 0.06),
       source: 'history',
+      match_reason: `Bokförd ${count} gång${count === 1 ? '' : 'er'} tidigare för denna motpart`,
     })
   }
 
@@ -137,12 +227,15 @@ export function getSuggestedCategories(
  */
 function accountToCategory(account: string, amount: number): string | null {
   if (amount > 0) {
-    // Income
+    // Income. Unknown accounts return null (not a blanket 'income_other') so
+    // the caller can tell a mapped account from a custom one and attach the
+    // custom-account diagnostic; the caller's fallback still lands on
+    // income_other, so the surfaced category is unchanged.
     const incomeMap: Record<string, string> = {
       '3001': 'income_services',
       '3900': 'income_other',
     }
-    return incomeMap[account] || 'income_other'
+    return incomeMap[account] || null
   }
 
   // Expense
@@ -165,70 +258,6 @@ function accountToCategory(account: string, amount: number): string | null {
   return expenseMap[account] || null
 }
 
-/**
- * Source priority for tiebreaking — used when two suggestions
- * have the same confidence score.
- */
-const SOURCE_PRIORITY: Record<SuggestedCategory['source'], number> = {
-  mapping_rule: 3,
-  ai: 2,
-  pattern: 1,
-  history: 0,
-}
-
-/**
- * Merge AI-generated suggestions into existing suggestion list.
- * AI suggestions take priority over history-based ones.
- * Deduplicates by category, preserving the higher-confidence entry.
- * When transactionAmount is provided, filters out wrong-direction suggestions.
- */
-export function mergeAiSuggestions(
-  existing: SuggestedCategory[],
-  aiSuggestions: { category: string; basAccount: string; confidence: number; reasoning: string }[],
-  transactionAmount?: number
-): SuggestedCategory[] {
-  const merged = [...existing]
-
-  for (const ai of aiSuggestions) {
-    // Skip suggestions that don't match transaction direction
-    if (transactionAmount !== undefined) {
-      if (transactionAmount > 0 && ai.category.startsWith('expense_')) continue
-      if (transactionAmount < 0 && ai.category.startsWith('income_')) continue
-    }
-
-    const existingIdx = merged.findIndex((s) => s.category === ai.category)
-    if (existingIdx !== -1) {
-      // Upgrade existing entry if the AI has higher confidence
-      if (ai.confidence > merged[existingIdx].confidence) {
-        merged[existingIdx] = {
-          ...merged[existingIdx],
-          account: ai.basAccount || merged[existingIdx].account,
-          confidence: ai.confidence,
-          source: 'ai',
-        }
-      }
-      continue
-    }
-
-    merged.push({
-      category: ai.category as TransactionCategory,
-      label: CATEGORY_LABELS[ai.category] || ai.category,
-      account: ai.basAccount || null,
-      confidence: ai.confidence,
-      source: 'ai',
-    })
-  }
-
-  // Sort by confidence first, then by source priority as tiebreaker
-  return merged
-    .sort((a, b) => {
-      const confidenceDiff = b.confidence - a.confidence
-      if (confidenceDiff !== 0) return confidenceDiff
-      return SOURCE_PRIORITY[b.source] - SOURCE_PRIORITY[a.source]
-    })
-    .slice(0, 5)
-}
-
 // ============================================================
 // Template Suggestions
 // ============================================================
@@ -244,44 +273,149 @@ export interface SuggestedTemplate {
   description_sv: string
   risk_level: string
   requires_review: boolean
+  line_pattern?: LinePatternEntry[] | null
+  // Learned VAT treatment on a single-line counterparty suggestion. Without
+  // it the review dialog previews the verifikation at gross with no moms leg,
+  // while the server books the expense net + 2641. Multi-line suggestions
+  // carry their VAT inside line_pattern instead.
+  vat_treatment?: VatTreatment | null
+  // Learned {sie_dim_no: code} bag on counterparty suggestions: prefills the
+  // review dialog's dimension picker (the server applies it at booking anyway;
+  // surfacing it keeps the user in the loop).
+  default_dimensions?: Record<string, string> | null
+}
+
+/**
+ * Get recently used templates from mapping rules.
+ * Extracts unique template_id values and returns them as suggestions.
+ */
+export function getRecentlyUsedTemplates(
+  mappingRules: MappingRule[],
+  entityType?: EntityType,
+  direction?: 'expense' | 'income' | 'transfer'
+): SuggestedTemplate[] {
+  const seen = new Set<string>()
+  const results: SuggestedTemplate[] = []
+
+  // Sort by most recent (highest priority first)
+  const sorted = [...mappingRules]
+    .filter((r) => r.is_active && r.template_id)
+    .sort((a, b) => (b.confidence_score || 0) - (a.confidence_score || 0))
+
+  for (const rule of sorted) {
+    if (!rule.template_id || seen.has(rule.template_id)) continue
+    seen.add(rule.template_id)
+
+    const template = getTemplateById(rule.template_id)
+    if (!template) continue
+
+    // Filter by entity applicability
+    if (entityType && template.entity_applicability !== 'all' && template.entity_applicability !== entityType) continue
+
+    // Filter by direction
+    if (direction && template.direction !== direction && template.direction !== 'transfer') continue
+
+    results.push({
+      template_id: template.id,
+      name_sv: template.name_sv,
+      name_en: template.name_en,
+      group: template.group,
+      debit_account: template.debit_account,
+      credit_account: template.credit_account,
+      confidence: 0.85,
+      description_sv: template.description_sv,
+      risk_level: template.risk_level,
+      requires_review: template.requires_review,
+    })
+
+    if (results.length >= 5) break
+  }
+
+  return results
 }
 
 /**
  * Get suggested booking templates for a transaction.
- * Tries embedding-based semantic search first, falls back to keyword matching.
+ * Keyword matching as primary, AI embedding search as optional enhancer.
  */
 export async function getSuggestedTemplates(
   transaction: Transaction,
-  entityType?: EntityType
+  entityType?: EntityType,
+  mappingRules?: MappingRule[]
 ): Promise<SuggestedTemplate[]> {
-  let matches: TemplateMatch[]
+  const seen = new Set<string>()
+  const results: SuggestedTemplate[] = []
 
-  try {
-    const aiExt = extensionRegistry.get('ai-categorization')
-    if (aiExt?.services?.findSimilarTemplates) {
-      matches = await aiExt.services.findSimilarTemplates(transaction, entityType)
-    } else {
-      matches = []
+  // 1. Boost recently-used templates from mapping rules
+  if (mappingRules) {
+    const direction = transaction.amount < 0 ? 'expense' : 'income'
+    const recent = getRecentlyUsedTemplates(mappingRules, entityType, direction)
+    for (const r of recent) {
+      if (!seen.has(r.template_id)) {
+        seen.add(r.template_id)
+        results.push(r)
+      }
     }
-  } catch {
-    matches = []
   }
 
-  // Fall back to keyword matching if embedding search returns nothing
-  if (matches.length === 0) {
-    matches = findMatchingTemplates(transaction, entityType)
+  // 2. Keyword + MCC matching (always available, no API keys needed)
+  const keywordMatches = findMatchingTemplates(transaction, entityType)
+  for (const m of keywordMatches) {
+    if (!seen.has(m.template.id)) {
+      seen.add(m.template.id)
+      results.push({
+        template_id: m.template.id,
+        name_sv: m.template.name_sv,
+        name_en: m.template.name_en,
+        group: m.template.group,
+        debit_account: m.template.debit_account,
+        credit_account: m.template.credit_account,
+        confidence: m.confidence,
+        description_sv: m.template.description_sv,
+        risk_level: m.template.risk_level,
+        requires_review: m.template.requires_review,
+      })
+    }
   }
 
-  return matches.map((m: TemplateMatch) => ({
-    template_id: m.template.id,
-    name_sv: m.template.name_sv,
-    name_en: m.template.name_en,
-    group: m.template.group,
-    debit_account: m.template.debit_account,
-    credit_account: m.template.credit_account,
-    confidence: m.confidence,
-    description_sv: m.template.description_sv,
-    risk_level: m.template.risk_level,
-    requires_review: m.template.requires_review,
-  }))
+  return results
+    .sort((a, b) => b.confidence - a.confidence)
+    .slice(0, 10)
+}
+
+/**
+ * Shape a learned counterparty template into the suggestion the transaction
+ * modal renders under "Tidigare motparter".
+ *
+ * Every field the review dialog later reads has to come across here: the
+ * dialog books through `counterparty_template_id`, so the accounts and VAT it
+ * previews must be the template's own, not the transaction category's
+ * fallbacks. A suggestion that omitted them previously left the dialog with an
+ * undefined default account, which crashed the page.
+ */
+export function buildCounterpartySuggestion(
+  template: CategorizationTemplate,
+  confidence: number,
+): SuggestedTemplate {
+  return {
+    template_id: toCounterpartyTemplateId(template.id),
+    name_sv: formatCounterpartyName(template.counterparty_name),
+    name_en: formatCounterpartyName(template.counterparty_name),
+    group: 'counterparty',
+    debit_account: template.debit_account,
+    credit_account: template.credit_account,
+    confidence,
+    description_sv: `${template.occurrence_count} tidigare bokföringar`,
+    risk_level: 'NONE',
+    requires_review: false,
+    line_pattern: template.line_pattern ?? null,
+    // Single-line templates book net expense + input VAT from this treatment
+    // (buildMappingResultFromCounterpartyTemplate); the review dialog needs it
+    // to preview the same verifikation.
+    vat_treatment: template.vat_treatment ?? null,
+    default_dimensions:
+      template.default_dimensions && Object.keys(template.default_dimensions).length > 0
+        ? template.default_dimensions
+        : null,
+  }
 }

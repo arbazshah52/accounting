@@ -10,11 +10,20 @@ import type { ComponentType } from 'react'
  */
 
 const SETTINGS_PANELS: Record<string, ComponentType> = {
-  'push-notifications': dynamic(
-    () => import('@/extensions/general/push-notifications/NotificationSettings').then(m => ({ default: m.NotificationSettings }))
-  ),
   'enable-banking': dynamic(
     () => import('@/extensions/general/enable-banking/components/BankingSettingsPanel')
+  ),
+  'cloud-backup': dynamic(
+    () => import('@/extensions/general/cloud-backup/components/CloudBackupCard')
+  ),
+  stripe: dynamic(
+    () => import('@/extensions/general/stripe/components/StripeSettingsPanel')
+  ),
+  woocommerce: dynamic(
+    () => import('@/extensions/general/woocommerce/components/WooCommerceSettingsPanel')
+  ),
+  shopify: dynamic(
+    () => import('@/extensions/general/shopify/components/ShopifySettingsPanel')
   ),
 }
 

@@ -1,26 +1,18 @@
-import { createClient } from '@/lib/supabase/server'
+import { withRouteContext } from '@/lib/api/with-route-context'
 import { NextResponse } from 'next/server'
 import { generateSupplierLedger } from '@/lib/reports/supplier-ledger'
 import { generateReconciliation } from '@/lib/reports/supplier-reconciliation'
 
-export async function GET(request: Request) {
-  const supabase = await createClient()
-
-  const { data: { user } } = await supabase.auth.getUser()
-
-  if (!user) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  }
-
+export const GET = withRouteContext('report.supplier_ledger', async (request, { supabase, companyId }) => {
   const { searchParams } = new URL(request.url)
   const asOfDate = searchParams.get('as_of_date') || undefined
   const periodId = searchParams.get('period_id') || undefined
 
-  const ledger = await generateSupplierLedger(supabase, user.id, asOfDate)
+  const ledger = await generateSupplierLedger(supabase, companyId, asOfDate)
 
   let reconciliation = null
   if (periodId) {
-    reconciliation = await generateReconciliation(supabase, user.id, periodId)
+    reconciliation = await generateReconciliation(supabase, companyId, periodId)
   }
 
   return NextResponse.json({
@@ -29,4 +21,4 @@ export async function GET(request: Request) {
       reconciliation,
     },
   })
-}
+})

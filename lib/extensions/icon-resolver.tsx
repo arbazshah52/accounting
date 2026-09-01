@@ -1,6 +1,6 @@
 import {
   Camera,
-  Sparkles,
+  Wand,
   MessageSquare,
   Bell,
   Inbox,
@@ -28,12 +28,16 @@ import {
   Ship,
   FileText,
   Shield,
+  Building2,
+  ArrowRightLeft,
+  Mail,
+  MessageCircle,
   type LucideIcon,
 } from 'lucide-react'
 
 const ICON_MAP: Record<string, LucideIcon> = {
   Camera,
-  Sparkles,
+  Wand,
   MessageSquare,
   Bell,
   Inbox,
@@ -61,6 +65,10 @@ const ICON_MAP: Record<string, LucideIcon> = {
   Ship,
   FileText,
   Shield,
+  Building2,
+  ArrowRightLeft,
+  Mail,
+  MessageCircle,
 }
 
 export function resolveIcon(name: string): LucideIcon {

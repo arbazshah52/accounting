@@ -1,42 +1,30 @@
-import { createClient } from '@/lib/supabase/server'
 import { NextResponse } from 'next/server'
+import { withRouteContext } from '@/lib/api/with-route-context'
+import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 
-export async function GET(
-  _request: Request,
-  { params }: { params: Promise<{ sector: string; slug: string }> }
-) {
+export const GET = withRouteContext<{ params: Promise<{ sector: string; slug: string }> }>(
+  'extension.settings.get',
+  async (_request, { supabase, companyId }, { params }) => {
   const { sector, slug } = await params
-  const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
-
-  if (!user) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  }
 
   const extensionId = `${sector}/${slug}`
 
   const { data } = await supabase
     .from('extension_data')
     .select('value')
-    .eq('user_id', user.id)
+    .eq('company_id', companyId)
     .eq('extension_id', extensionId)
     .eq('key', 'settings')
     .single()
 
   return NextResponse.json({ data: data?.value ?? {} })
-}
+  },
+)
 
-export async function PATCH(
-  request: Request,
-  { params }: { params: Promise<{ sector: string; slug: string }> }
-) {
+export const PATCH = withRouteContext<{ params: Promise<{ sector: string; slug: string }> }>(
+  'extension.settings.update',
+  async (request, { supabase, user, companyId }, { params }) => {
   const { sector, slug } = await params
-  const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
-
-  if (!user) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  }
 
   const body = await request.json()
   const extensionId = `${sector}/${slug}`
@@ -45,7 +33,7 @@ export async function PATCH(
   const { data: existing } = await supabase
     .from('extension_data')
     .select('value')
-    .eq('user_id', user.id)
+    .eq('company_id', companyId)
     .eq('extension_id', extensionId)
     .eq('key', 'settings')
     .single()
@@ -57,6 +45,7 @@ export async function PATCH(
     .upsert(
       {
         user_id: user.id,
+        company_id: companyId,
         extension_id: extensionId,
         key: 'settings',
         value: mergedSettings,
@@ -67,8 +56,10 @@ export async function PATCH(
     .single()
 
   if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 })
+    return NextResponse.json({ error: getUserErrorMessage(error) }, { status: 500 })
   }
 
   return NextResponse.json({ data: data.value })
-}
+  },
+  { requireWrite: true },
+)

@@ -18,8 +18,8 @@ interface ConfirmDeleteDialogProps {
 export default function ConfirmDeleteDialog({
   open,
   onOpenChange,
-  title = 'Bekrafta borttagning',
-  description = 'Ar du saker pa att du vill ta bort detta? Atgarden kan inte angras.',
+  title = 'Bekräfta borttagning',
+  description = 'Är du säker på att du vill ta bort detta? Åtgärden kan inte ångras.',
   onConfirm,
   isDeleting = false,
 }: ConfirmDeleteDialogProps) {
@@ -33,8 +33,8 @@ export default function ConfirmDeleteDialog({
       <DialogContent className="max-w-sm">
         <DialogHeader>
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-red-100 dark:bg-red-950/30">
-              <AlertTriangle className="h-5 w-5 text-red-600 dark:text-red-400" />
+            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-destructive/10">
+              <AlertTriangle className="h-5 w-5 text-destructive" />
             </div>
             <div>
               <DialogTitle>{title}</DialogTitle>

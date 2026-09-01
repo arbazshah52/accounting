@@ -1,18 +1,14 @@
 'use client'
 
 import Link from 'next/link'
+import { useTranslations } from 'next-intl'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import {
   CheckCircle,
   XCircle,
-  FileText,
-  Link2,
-  Sparkles,
-  Copy,
   ArrowRight,
   RotateCcw,
-  ExternalLink,
 } from 'lucide-react'
 import type { IngestResult } from '@/lib/transactions/ingest'
 
@@ -25,17 +21,18 @@ export default function BankFileResultStep({
   result,
   onNewImport,
 }: BankFileResultStepProps) {
+  const t = useTranslations('transactions')
   const isSuccess = result.imported > 0 || result.duplicates > 0
 
   return (
     <div className="space-y-6">
       {/* Status header */}
-      <Card className={isSuccess ? 'border-green-300' : 'border-destructive/50'}>
+      <Card className={isSuccess ? 'border-border' : 'border-destructive/50'}>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
             {isSuccess ? (
               <>
-                <CheckCircle className="h-6 w-6 text-green-600" />
+                <CheckCircle className="h-6 w-6 text-success" />
                 Import genomförd
               </>
             ) : (
@@ -50,51 +47,28 @@ export default function BankFileResultStep({
               ? `${result.imported} transaktioner importerades framgångsrikt.`
               : `${result.errors} fel uppstod under importen.`}
           </CardDescription>
+          {/* Close the silent-dedup loop: without this line, skipped rows just
+              look like they vanished (fewer imported than parsed, no
+              explanation). */}
+          {result.duplicates > 0 && (
+            <CardDescription>
+              {t('import_duplicate_result', { count: result.duplicates })}
+            </CardDescription>
+          )}
         </CardHeader>
+        {!isSuccess && result.first_error && (
+          <CardContent>
+            <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm">
+              <p className="font-medium text-destructive">Databasfel</p>
+              <p className="mt-1 font-mono text-xs text-muted-foreground break-all">
+                {result.first_error.message}
+                {result.first_error.details ? `: ${result.first_error.details}` : ''}
+                {result.first_error.code ? ` (${result.first_error.code})` : ''}
+              </p>
+            </div>
+          </CardContent>
+        )}
       </Card>
-
-      {/* Stats */}
-      <div className="grid gap-4 md:grid-cols-4">
-        <Card>
-          <CardContent className="pt-6">
-            <div className="flex items-center gap-2 text-muted-foreground mb-1">
-              <FileText className="h-4 w-4" />
-              <span className="text-sm">Importerade</span>
-            </div>
-            <p className="text-2xl font-bold text-green-600">{result.imported}</p>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardContent className="pt-6">
-            <div className="flex items-center gap-2 text-muted-foreground mb-1">
-              <Copy className="h-4 w-4" />
-              <span className="text-sm">Dubletter</span>
-            </div>
-            <p className="text-2xl font-bold text-muted-foreground">{result.duplicates}</p>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardContent className="pt-6">
-            <div className="flex items-center gap-2 text-muted-foreground mb-1">
-              <Sparkles className="h-4 w-4" />
-              <span className="text-sm">Auto-bokförda</span>
-            </div>
-            <p className="text-2xl font-bold">{result.auto_categorized}</p>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardContent className="pt-6">
-            <div className="flex items-center gap-2 text-muted-foreground mb-1">
-              <Link2 className="h-4 w-4" />
-              <span className="text-sm">Fakturamatchade</span>
-            </div>
-            <p className="text-2xl font-bold">{result.auto_matched_invoices}</p>
-          </CardContent>
-        </Card>
-      </div>
 
       {/* Next steps */}
       {isSuccess && (
@@ -145,21 +119,19 @@ export default function BankFileResultStep({
       )}
 
       {/* Actions */}
-      <div className="flex justify-between">
-        <Button variant="outline" onClick={onNewImport}>
+      <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-between">
+        <Button variant="outline" className="min-h-11" onClick={onNewImport}>
           <RotateCcw className="mr-2 h-4 w-4" />
           Ny import
         </Button>
-        <div className="flex gap-2">
-          {isSuccess && (
-            <Button asChild>
-              <Link href="/transactions">
-                Visa transaktioner
-                <ArrowRight className="ml-2 h-4 w-4" />
-              </Link>
-            </Button>
-          )}
-        </div>
+        {isSuccess && (
+          <Button className="min-h-11" asChild>
+            <Link href="/transactions">
+              Visa transaktioner
+              <ArrowRight className="ml-2 h-4 w-4" />
+            </Link>
+          </Button>
+        )}
       </div>
     </div>
   )
