@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest'
+import { HouseworkTypeSchema } from '../schemas'
 import {
   // Enums
   EntityTypeSchema,
@@ -22,8 +23,10 @@ import {
   // Invoice schemas
   CreateInvoiceItemSchema,
   CreateInvoiceSchema,
+  UpdateInvoiceSchema,
   CreateCreditNoteSchema,
   MarkInvoicePaidSchema,
+  CreateRecurringScheduleSchema,
   // Customer schemas
   CreateCustomerSchema,
   // Supplier schemas
@@ -65,10 +68,12 @@ import {
   // Report query schemas
   VatDeclarationQuerySchema,
   PaginationQuerySchema,
+  // Employee schemas
+  CreateEmployeeSchema,
 } from '../schemas'
 
 // ============================================================
-// Helpers — minimal valid objects for composition
+// Helpers: minimal valid objects for composition
 // ============================================================
 
 const validUuid = '550e8400-e29b-41d4-a716-446655440000'
@@ -194,6 +199,7 @@ describe('Enum schemas', () => {
       'opening_balance', 'year_end', 'storno', 'correction',
       'import', 'system', 'supplier_invoice_registered',
       'supplier_invoice_paid', 'supplier_invoice_cash_payment', 'supplier_credit_note',
+      'vat_settlement',
     ]
     for (const s of sources) {
       expect(JournalEntrySourceTypeSchema.safeParse(s).success).toBe(true)
@@ -243,11 +249,13 @@ describe('Enum schemas', () => {
     const types = [
       'moms_monthly', 'moms_quarterly', 'moms_yearly', 'f_skatt',
       'arbetsgivardeklaration', 'inkomstdeklaration_ef', 'inkomstdeklaration_ab',
-      'arsredovisning', 'periodisk_sammanstallning', 'bokslut',
+      'arsredovisning', 'arsstamma', 'periodisk_sammanstallning',
     ]
     for (const t of types) {
       expect(TaxDeadlineTypeSchema.safeParse(t).success).toBe(true)
     }
+    // Retired: replaced by the statutory arsstamma deadline (ABL 7:10).
+    expect(TaxDeadlineTypeSchema.safeParse('bokslut').success).toBe(false)
   })
 
   it('NormalBalanceSchema and MappingRuleTypeSchema', () => {
@@ -270,6 +278,33 @@ describe('Enum schemas', () => {
 // Invoice schemas
 // ============================================================
 
+describe('CreateInvoiceSchema: ROT/RUT line completeness', () => {
+  const paths = (r: { success: boolean; error?: { issues: Array<{ path: PropertyKey[] }> } }) =>
+    r.success ? [] : r.error!.issues.map((i) => i.path.join('.'))
+  const rutLine = (extra: Record<string, unknown>) => validInvoiceItem({ deduction_type: 'rut', ...extra })
+
+  it('requires a same-kind arbetstyp and hours > 0 on invoice documents', () => {
+    expect(paths(CreateInvoiceSchema.safeParse(validInvoice({ items: [rutLine({})] })))).toEqual(
+      expect.arrayContaining(['items.0.work_type', 'items.0.labor_hours']),
+    )
+    expect(paths(CreateInvoiceSchema.safeParse(validInvoice({ items: [rutLine({ work_type: 'BYGG', labor_hours: 2 })] })))).toEqual(['items.0.work_type'])
+    expect(CreateInvoiceSchema.safeParse(validInvoice({ items: [rutLine({ work_type: 'STAD', labor_hours: 2 })] })).success).toBe(true)
+    // Schablontjänst: no hours needed
+    expect(CreateInvoiceSchema.safeParse(validInvoice({ items: [rutLine({ work_type: 'TVATT' })] })).success).toBe(true)
+  })
+
+  it('does not apply to proformas / delivery notes (server nulls the fields) nor to text rows', () => {
+    expect(CreateInvoiceSchema.safeParse(validInvoice({ document_type: 'proforma', items: [rutLine({})] })).success).toBe(true)
+    expect(CreateInvoiceSchema.safeParse(validInvoice({ items: [validInvoiceItem({ line_type: 'text', description: '', deduction_type: 'rut' })] })).success).toBe(true)
+  })
+
+  it('applies to UpdateInvoiceSchema too', () => {
+    const { save_as_draft: _s, ...body } = validInvoice({ items: [rutLine({})] }) as Record<string, unknown>
+    expect(UpdateInvoiceSchema.safeParse(body).success).toBe(false)
+    expect(UpdateInvoiceSchema.safeParse({ ...body, items: [rutLine({ work_type: 'STAD', labor_hours: 1 })] }).success).toBe(true)
+  })
+})
+
 describe('CreateInvoiceSchema', () => {
   it('accepts a valid invoice', () => {
     const result = CreateInvoiceSchema.safeParse(validInvoice())
@@ -284,6 +319,38 @@ describe('CreateInvoiceSchema', () => {
       notes: 'Net 30',
     }))
     expect(result.success).toBe(true)
+  })
+
+  it('payment_link_url accepts a valid https URL', () => {
+    const result = CreateInvoiceSchema.safeParse(validInvoice({
+      payment_link_url: 'https://buy.stripe.com/test_abc123',
+    }))
+    expect(result.success).toBe(true)
+    if (result.success) {
+      expect(result.data.payment_link_url).toBe('https://buy.stripe.com/test_abc123')
+    }
+  })
+
+  it('payment_link_url normalises empty string to undefined (form always sends the field)', () => {
+    const result = CreateInvoiceSchema.safeParse(validInvoice({ payment_link_url: '' }))
+    expect(result.success).toBe(true)
+    if (result.success) {
+      expect(result.data.payment_link_url).toBeUndefined()
+    }
+  })
+
+  it('payment_link_url rejects non-https and malformed values', () => {
+    const bad = [
+      'http://buy.stripe.com/abc', // plaintext link in a customer email
+      'javascript:alert(1)',
+      'not a url',
+      `https://pay.example.se/${'a'.repeat(2049)}`, // over the 2048 cap
+    ]
+    for (const value of bad) {
+      expect(
+        CreateInvoiceSchema.safeParse(validInvoice({ payment_link_url: value })).success,
+      ).toBe(false)
+    }
   })
 
   it('accepts invoice with per-line VAT rates', () => {
@@ -380,6 +447,64 @@ describe('CreateInvoiceSchema', () => {
     }))
     expect(result.success).toBe(true)
   })
+
+  // Regression: the dashboard invoice form always sends the self-billing fields
+  // (default '' for a normal invoice). Empty strings must read as "not
+  // provided", not fail min(1)/isoDate, or every regular invoice create 400s.
+  it('treats empty self-billing strings as omitted (not a validation error)', () => {
+    const result = CreateInvoiceSchema.safeParse(validInvoice({
+      external_invoice_number: '',
+      self_billing_agreement_ref: '',
+      received_date: '',
+    }))
+    expect(result.success).toBe(true)
+    if (result.success) {
+      expect(result.data.external_invoice_number).toBeUndefined()
+      expect(result.data.self_billing_agreement_ref).toBeUndefined()
+      expect(result.data.received_date).toBeUndefined()
+    }
+  })
+
+  it('still accepts real self-billing values', () => {
+    const result = CreateInvoiceSchema.safeParse(validInvoice({
+      is_self_billed: true,
+      external_invoice_number: 'CUST-2026-014',
+      self_billing_agreement_ref: 'AVTAL-7',
+      received_date: '2026-07-07',
+    }))
+    expect(result.success).toBe(true)
+    if (result.success) {
+      expect(result.data.external_invoice_number).toBe('CUST-2026-014')
+      expect(result.data.received_date).toBe('2026-07-07')
+    }
+  })
+})
+
+describe('UpdateInvoiceSchema', () => {
+  it('accepts a valid update body', () => {
+    const result = UpdateInvoiceSchema.safeParse(validInvoice())
+    expect(result.success).toBe(true)
+  })
+
+  it('rejects an empty items array', () => {
+    const result = UpdateInvoiceSchema.safeParse(validInvoice({ items: [] }))
+    expect(result.success).toBe(false)
+  })
+
+  it('rejects an invalid item shape', () => {
+    const result = UpdateInvoiceSchema.safeParse(validInvoice({
+      items: [validInvoiceItem({ description: '' })],
+    }))
+    expect(result.success).toBe(false)
+  })
+
+  it('drops save_as_draft: editing a draft never re-creates it', () => {
+    const result = UpdateInvoiceSchema.safeParse(validInvoice({ save_as_draft: true }))
+    expect(result.success).toBe(true)
+    if (result.success) {
+      expect(result.data).not.toHaveProperty('save_as_draft')
+    }
+  })
 })
 
 describe('CreateInvoiceItemSchema', () => {
@@ -396,6 +521,59 @@ describe('CreateInvoiceItemSchema', () => {
   it('rejects non-numeric quantity', () => {
     const result = CreateInvoiceItemSchema.safeParse(validInvoiceItem({ quantity: 'ten' }))
     expect(result.success).toBe(false)
+  })
+
+  it('accepts orgnr-shaped brf_org_number values', () => {
+    for (const value of ['769600-0000', '7696000000', '167696000000']) {
+      const result = CreateInvoiceItemSchema.safeParse(validInvoiceItem({ brf_org_number: value }))
+      expect(result.success).toBe(true)
+    }
+  })
+
+  it('normalizes an empty brf_org_number to null', () => {
+    const result = CreateInvoiceItemSchema.safeParse(validInvoiceItem({ brf_org_number: '' }))
+    expect(result.success).toBe(true)
+    if (result.success) expect(result.data.brf_org_number).toBeNull()
+  })
+
+  it('rejects malformed brf_org_number values', () => {
+    // incl. a 12-digit value without the mandatory sekelsiffra 16 prefix
+    for (const value of ['---', '123', '76-96000000', 'ABC600-0000', '123456789012']) {
+      const result = CreateInvoiceItemSchema.safeParse(validInvoiceItem({ brf_org_number: value }))
+      expect(result.success).toBe(false)
+    }
+  })
+
+  it('rejects a product row with an empty description', () => {
+    const result = CreateInvoiceItemSchema.safeParse(validInvoiceItem({ description: '   ' }))
+    expect(result.success).toBe(false)
+  })
+
+  it('rejects a product row with non-positive quantity', () => {
+    const result = CreateInvoiceItemSchema.safeParse(validInvoiceItem({ quantity: 0 }))
+    expect(result.success).toBe(false)
+  })
+
+  it('accepts a free-text row with an empty description and zero amounts', () => {
+    const result = CreateInvoiceItemSchema.safeParse({
+      line_type: 'text',
+      description: '',
+      quantity: 0,
+      unit: '',
+      unit_price: 0,
+    })
+    expect(result.success).toBe(true)
+  })
+
+  it('accepts a free-text row carrying explanatory text', () => {
+    const result = CreateInvoiceItemSchema.safeParse({
+      line_type: 'text',
+      description: 'Arbetet utfört enligt offert 2026-04',
+      quantity: 0,
+      unit: '',
+      unit_price: 0,
+    })
+    expect(result.success).toBe(true)
   })
 })
 
@@ -479,6 +657,9 @@ describe('CreateCustomerSchema', () => {
     const result = CreateCustomerSchema.safeParse(validCustomer({
       email: 'billing@acme.se',
       phone: '+46701234567',
+      contact_person: 'Anna Andersson',
+      invoice_email_cc_addresses: ['finance@acme.se'],
+      invoice_email_bcc_addresses: ['archive@acme.se'],
       address_line1: 'Storgatan 1',
       address_line2: 'Box 123',
       postal_code: '111 22',
@@ -532,6 +713,93 @@ describe('CreateCustomerSchema', () => {
     const result = CreateCustomerSchema.safeParse(validCustomer({ default_payment_terms: 30.5 }))
     expect(result.success).toBe(false)
   })
+
+  it('rejects more than 19 customer invoice copy recipients across CC and BCC', () => {
+    const result = CreateCustomerSchema.safeParse(validCustomer({
+      invoice_email_cc_addresses: Array.from(
+        { length: 10 },
+        (_, index) => `copy-${index}@example.test`,
+      ),
+      invoice_email_bcc_addresses: Array.from(
+        { length: 10 },
+        (_, index) => `archive-${index}@example.test`,
+      ),
+    }))
+    expect(result.success).toBe(false)
+  })
+})
+
+// Where an individual's personnummer lands (#1707 follow-up). Synthetic
+// personnummer throughout, never a real one.
+describe('CreateCustomerSchema: personnummer placement', () => {
+  it('moves a personnummer-shaped org_number on an individual into personal_number', () => {
+    const result = CreateCustomerSchema.safeParse({
+      name: 'Anna Andersson',
+      customer_type: 'individual',
+      org_number: '19900101-1234',
+    })
+    expect(result.success).toBe(true)
+    if (result.success) {
+      expect(result.data.personal_number).toBe('19900101-1234')
+      expect(result.data.org_number).toBeUndefined()
+    }
+  })
+
+  it('strips whitespace from the moved value so it matches the personnummer input forms', () => {
+    const result = CreateCustomerSchema.safeParse({
+      name: 'Anna Andersson',
+      customer_type: 'individual',
+      org_number: '19900101 1234',
+    })
+    expect(result.success).toBe(true)
+    if (result.success) expect(result.data.personal_number).toBe('199001011234')
+  })
+
+  it('drops org_number when it duplicates personal_number', () => {
+    const result = CreateCustomerSchema.safeParse({
+      name: 'Anna Andersson',
+      customer_type: 'individual',
+      org_number: '199001011234',
+      personal_number: '19900101-1234',
+    })
+    expect(result.success).toBe(true)
+    if (result.success) {
+      expect(result.data.personal_number).toBe('19900101-1234')
+      expect(result.data.org_number).toBeUndefined()
+    }
+  })
+
+  it('rejects an org_number that is a different personnummer than personal_number', () => {
+    const result = CreateCustomerSchema.safeParse({
+      name: 'Anna Andersson',
+      customer_type: 'individual',
+      org_number: '19850505-5555',
+      personal_number: '19900101-1234',
+    })
+    expect(result.success).toBe(false)
+    if (!result.success) {
+      expect(result.error.issues.some((issue) => issue.path.join('.') === 'org_number')).toBe(true)
+    }
+  })
+
+  it('still rejects a personnummer-shaped org_number on a business customer', () => {
+    const result = CreateCustomerSchema.safeParse(validCustomer({ org_number: '19900101-1234' }))
+    expect(result.success).toBe(false)
+    if (!result.success) {
+      expect(result.error.issues.some((issue) => issue.path.join('.') === 'org_number')).toBe(true)
+    }
+  })
+
+  it('leaves a legal-entity organisationsnummer alone on every customer_type', () => {
+    for (const customer_type of ['individual', 'swedish_business'] as const) {
+      const result = CreateCustomerSchema.safeParse({ name: 'X', customer_type, org_number: '556677-8899' })
+      expect(result.success).toBe(true)
+      if (result.success) {
+        expect(result.data.org_number).toBe('556677-8899')
+        expect(result.data.personal_number).toBeUndefined()
+      }
+    }
+  })
 })
 
 // ============================================================
@@ -575,6 +843,24 @@ describe('CreateSupplierSchema', () => {
   it('accepts valid 4-digit expense account', () => {
     const result = CreateSupplierSchema.safeParse(validSupplier({ default_expense_account: '6200' }))
     expect(result.success).toBe(true)
+  })
+
+  // The web form submits untouched optional inputs as '' (Björn 2026-08-17:
+  // saving with the field left blank failed "Kontonummer måste vara 4 siffror").
+  it('treats empty-string expense account as absent', () => {
+    const result = CreateSupplierSchema.safeParse(validSupplier({ default_expense_account: '' }))
+    expect(result.success).toBe(true)
+    if (result.success) {
+      expect(result.data.default_expense_account).toBeUndefined()
+    }
+  })
+
+  it('treats empty-string email as absent', () => {
+    const result = CreateSupplierSchema.safeParse(validSupplier({ email: '' }))
+    expect(result.success).toBe(true)
+    if (result.success) {
+      expect(result.data.email).toBeUndefined()
+    }
   })
 })
 
@@ -644,6 +930,34 @@ describe('CreateSupplierInvoiceSchema', () => {
     expect(result.success).toBe(false)
   })
 
+  // The DB CHECK supplier_invoices_exchange_rate_check reads
+  // `exchange_rate IS NULL OR (exchange_rate > 0 AND exchange_rate < 100000)`.
+  // The schema had no ceiling at all, so a fat-fingered rate reached Postgres
+  // and came back as a 23514 the route surfaced as a 500. These three pin the
+  // mirror to the constraint, exclusivity included.
+  it('rejects an exchange rate at or above the DB ceiling of 100000', () => {
+    const result = CreateSupplierInvoiceSchema.safeParse(
+      validSupplierInvoice({ exchange_rate: 250000 })
+    )
+    expect(result.success).toBe(false)
+    const issue = result.error?.issues.find((i) => i.path.join('.') === 'exchange_rate')
+    expect(issue?.message).toContain('100 000')
+  })
+
+  it('rejects exactly 100000: the CHECK bound is exclusive', () => {
+    const result = CreateSupplierInvoiceSchema.safeParse(
+      validSupplierInvoice({ exchange_rate: 100000 })
+    )
+    expect(result.success).toBe(false)
+  })
+
+  it('accepts 99999.99, just inside the exclusive ceiling', () => {
+    const result = CreateSupplierInvoiceSchema.safeParse(
+      validSupplierInvoice({ exchange_rate: 99999.99 })
+    )
+    expect(result.success).toBe(true)
+  })
+
   it('accepts item with legacy quantity/unit_price fields', () => {
     const result = CreateSupplierInvoiceSchema.safeParse(
       validSupplierInvoice({
@@ -681,6 +995,95 @@ describe('CreateSupplierInvoiceItemSchema', () => {
       )
       expect(result.success).toBe(true)
     }
+  })
+
+  it('rejects percent-shaped or non-statutory vat_rate (decimal convention, issue #310)', () => {
+    // 25/12/6 are the percent-integer shape (books 2500 % VAT if accepted),
+    // 0.19 is a foreign decimal rate, 100 is the old max() boundary.
+    for (const rate of [25, 12, 6, 0.19, 100]) {
+      const result = CreateSupplierInvoiceItemSchema.safeParse(
+        validSupplierInvoiceItem({ vat_rate: rate })
+      )
+      expect(result.success).toBe(false)
+    }
+  })
+
+  it('rejects percent-shaped vat_rate with a unit hint in the message', () => {
+    const result = CreateSupplierInvoiceItemSchema.safeParse(
+      validSupplierInvoiceItem({ vat_rate: 25 })
+    )
+    expect(result.success).toBe(false)
+    if (!result.success) {
+      expect(result.error.issues[0].message).toMatch(/decimal fraction/)
+    }
+  })
+
+  it('accepts vat_amount up to line_total * vat_rate', () => {
+    const result = CreateSupplierInvoiceItemSchema.safeParse(
+      validSupplierInvoiceItem({ amount: 5000, vat_rate: 0.25, vat_amount: 1250 })
+    )
+    expect(result.success).toBe(true)
+  })
+
+  it('accepts partial-deduction vat_amount (bilförmån 50%)', () => {
+    const result = CreateSupplierInvoiceItemSchema.safeParse(
+      validSupplierInvoiceItem({ amount: 5000, vat_rate: 0.25, vat_amount: 625 })
+    )
+    expect(result.success).toBe(true)
+  })
+
+  it('rejects vat_amount above line_total * vat_rate', () => {
+    const result = CreateSupplierInvoiceItemSchema.safeParse(
+      validSupplierInvoiceItem({ amount: 5000, vat_rate: 0.25, vat_amount: 2000 })
+    )
+    expect(result.success).toBe(false)
+  })
+
+  it('accepts vat_amount with 1-öre rounding tolerance', () => {
+    const result = CreateSupplierInvoiceItemSchema.safeParse(
+      validSupplierInvoiceItem({ amount: 100.04, vat_rate: 0.25, vat_amount: 25.02 })
+    )
+    expect(result.success).toBe(true)
+  })
+
+  it('accepts apply_slp as an optional boolean (särskild löneskatt opt-in)', () => {
+    const flagged = CreateSupplierInvoiceItemSchema.safeParse(
+      validSupplierInvoiceItem({ account_number: '7412', vat_rate: 0, apply_slp: true })
+    )
+    expect(flagged.success).toBe(true)
+
+    const omitted = CreateSupplierInvoiceItemSchema.safeParse(validSupplierInvoiceItem())
+    expect(omitted.success).toBe(true)
+  })
+
+  it('rejects non-boolean apply_slp', () => {
+    const result = CreateSupplierInvoiceItemSchema.safeParse(
+      validSupplierInvoiceItem({ apply_slp: 'yes' })
+    )
+    expect(result.success).toBe(false)
+  })
+
+  it('works with quantity * unit_price line total', () => {
+    const overByABit = CreateSupplierInvoiceItemSchema.safeParse(
+      validSupplierInvoiceItem({
+        amount: undefined,
+        quantity: 4,
+        unit_price: 100,
+        vat_rate: 0.25,
+        vat_amount: 200,
+      })
+    )
+    expect(overByABit.success).toBe(false)
+    const exact = CreateSupplierInvoiceItemSchema.safeParse(
+      validSupplierInvoiceItem({
+        amount: undefined,
+        quantity: 4,
+        unit_price: 100,
+        vat_rate: 0.25,
+        vat_amount: 100,
+      })
+    )
+    expect(exact.success).toBe(true)
   })
 })
 
@@ -977,6 +1380,36 @@ describe('MatchInvoiceSchema', () => {
     const result = MatchInvoiceSchema.safeParse({ invoice_id: 'INV-001' })
     expect(result.success).toBe(false)
   })
+
+  // manual_exchange_rate lands in invoice_payments.payment_exchange_rate,
+  // whose CHECK is `> 0 AND < 100000`. The old `.max(100000)` was inclusive:
+  // exactly 100000 passed Zod and then violated the constraint.
+  it('rejects exactly 100000 for manual_exchange_rate (exclusive CHECK)', () => {
+    const result = MatchInvoiceSchema.safeParse({
+      invoice_id: validUuid,
+      manual_exchange_rate: 100000,
+    })
+    expect(result.success).toBe(false)
+  })
+
+  it('accepts 99999.99 for manual_exchange_rate', () => {
+    const result = MatchInvoiceSchema.safeParse({
+      invoice_id: validUuid,
+      manual_exchange_rate: 99999.99,
+    })
+    expect(result.success).toBe(true)
+  })
+
+  it('rejects a zero or negative manual_exchange_rate', () => {
+    expect(MatchInvoiceSchema.safeParse({
+      invoice_id: validUuid,
+      manual_exchange_rate: 0,
+    }).success).toBe(false)
+    expect(MatchInvoiceSchema.safeParse({
+      invoice_id: validUuid,
+      manual_exchange_rate: -11.5,
+    }).success).toBe(false)
+  })
 })
 
 describe('MatchSupplierInvoiceSchema', () => {
@@ -1004,7 +1437,198 @@ describe('UpdateSettingsSchema', () => {
   it('accepts partial update', () => {
     const result = UpdateSettingsSchema.safeParse({
       company_name: 'My AB',
+    })
+    expect(result.success).toBe(true)
+  })
+
+  it('rejects more than 19 fixed invoice copy recipients in total', () => {
+    const result = UpdateSettingsSchema.safeParse({
+      invoice_email_cc_addresses: Array.from(
+        { length: 10 },
+        (_, index) => `copy-${index}@example.test`,
+      ),
+      invoice_email_bcc_addresses: Array.from(
+        { length: 10 },
+        (_, index) => `archive-${index}@example.test`,
+      ),
+    })
+
+    expect(result.success).toBe(false)
+  })
+
+  it('accepts empty strings when clearing nested invoice payment account fields', () => {
+    const result = UpdateSettingsSchema.safeParse({
+      invoice_payment_accounts: {
+        SEK: {
+          clearing_number: '',
+          account_number: '',
+          bankgiro: '',
+          plusgiro: '',
+          iban: '',
+          bic: '',
+        },
+      },
+    })
+
+    expect(result.success).toBe(true)
+  })
+
+  it('accepts a USD payment account with routing number + account number + BIC and no IBAN', () => {
+    const result = UpdateSettingsSchema.safeParse({
+      invoice_payment_accounts: {
+        USD: {
+          bank_name: 'Wise US Inc',
+          bic: 'trwius35xxx',
+          bank_code: '084 009 519',
+          foreign_account_number: '9600 0012 3456 7890',
+        },
+      },
+    })
+
+    expect(result.success).toBe(true)
+    if (result.success) {
+      const usd = result.data.invoice_payment_accounts?.USD
+      expect(usd?.bic).toBe('TRWIUS35XXX')
+      expect(usd?.bank_code).toBe('084009519')
+      expect(usd?.foreign_account_number).toBe('9600001234567890')
+    }
+  })
+
+  it('accepts a GBP payment account with a dashed sort code', () => {
+    const result = UpdateSettingsSchema.safeParse({
+      invoice_payment_accounts: {
+        GBP: { bic: 'NWBKGB2L', bank_code: '60-16-13', foreign_account_number: '31926819' },
+      },
+    })
+    expect(result.success).toBe(true)
+  })
+
+  it('rejects a USD payment account with neither IBAN nor the full routing triple', () => {
+    const result = UpdateSettingsSchema.safeParse({
+      invoice_payment_accounts: {
+        USD: { bank_code: '084009519', foreign_account_number: '9600001234567890' },
+      },
+    })
+    expect(result.success).toBe(false)
+  })
+
+  it('still requires an IBAN for an EUR payment account even with a routing triple', () => {
+    const result = UpdateSettingsSchema.safeParse({
+      invoice_payment_accounts: {
+        EUR: { bic: 'DEUTDEFF', bank_code: '37040044', foreign_account_number: '0532013000' },
+      },
+    })
+    expect(result.success).toBe(false)
+  })
+
+  it('accepts null when clearing the legacy SEK bank account mirror', () => {
+    const result = UpdateSettingsSchema.safeParse({
+      bank_name: null,
+      clearing_number: null,
+      account_number: null,
+      bankgiro: null,
+      plusgiro: null,
+      swish: null,
+      iban: null,
+      bic: null,
+    })
+
+    expect(result.success).toBe(true)
+  })
+
+  it('accepts and normalizes a non-Swedish IBAN in the legacy SEK mirror', () => {
+    const result = UpdateSettingsSchema.safeParse({
+      iban: 'gb29 nwbk 6016 1331 9268 19',
+    })
+
+    expect(result.success).toBe(true)
+    if (result.success) expect(result.data.iban).toBe('GB29NWBK60161331926819')
+  })
+
+  it('accepts a positive next_arrival_number (supplier-invoice start floor)', () => {
+    const result = UpdateSettingsSchema.safeParse({ next_arrival_number: 248 })
+    expect(result.success).toBe(true)
+    if (result.success) {
+      expect(result.data.next_arrival_number).toBe(248)
+    }
+  })
+
+  it('rejects a non-positive next_arrival_number', () => {
+    expect(UpdateSettingsSchema.safeParse({ next_arrival_number: 0 }).success).toBe(false)
+    expect(UpdateSettingsSchema.safeParse({ next_arrival_number: -5 }).success).toBe(false)
+    expect(UpdateSettingsSchema.safeParse({ next_arrival_number: 1.5 }).success).toBe(false)
+  })
+
+  it('accepts vat_registered: true with required vat_number and moms_period', () => {
+    const result = UpdateSettingsSchema.safeParse({
       vat_registered: true,
+      vat_number: 'SE556123456701',
+      moms_period: 'quarterly',
+    })
+    expect(result.success).toBe(true)
+  })
+
+  it('accepts vat_registered: true without vat_number at schema level (route-level check uses effective state)', () => {
+    const result = UpdateSettingsSchema.safeParse({
+      vat_registered: true,
+      moms_period: 'quarterly',
+    })
+    expect(result.success).toBe(true)
+  })
+
+  it('accepts vat_registered: true without moms_period at schema level (route-level check uses effective state)', () => {
+    const result = UpdateSettingsSchema.safeParse({
+      vat_registered: true,
+      vat_number: 'SE556123456701',
+    })
+    expect(result.success).toBe(true)
+  })
+
+  it('normalises vat_number (lowercase, spaces, hyphens) to the canonical SE+12 form', () => {
+    const result = UpdateSettingsSchema.safeParse({
+      vat_registered: true,
+      vat_number: 'se 556123-4567 01',
+      moms_period: 'quarterly',
+    })
+    expect(result.success).toBe(true)
+    if (result.success) {
+      expect(result.data.vat_number).toBe('SE556123456701')
+    }
+  })
+
+  it('rejects vat_number with 14 digits (the SE + 12-digit personnummer + 01 bug)', () => {
+    const result = UpdateSettingsSchema.safeParse({
+      vat_registered: true,
+      vat_number: 'SE19900101123401',
+      moms_period: 'quarterly',
+    })
+    expect(result.success).toBe(false)
+    if (!result.success) {
+      const vatError = result.error.issues.find(i => i.path.includes('vat_number'))
+      expect(vatError?.message).toContain('SE följt av 12 siffror')
+    }
+  })
+
+  it('allows aktiebolag with kontantmetoden (BFL 5 kap. 2 §)', () => {
+    const result = UpdateSettingsSchema.safeParse({
+      entity_type: 'aktiebolag',
+      accounting_method: 'cash',
+    })
+    expect(result.success).toBe(true)
+  })
+
+  it('allows aktiebolag with faktureringsmetoden', () => {
+    const result = UpdateSettingsSchema.safeParse({
+      entity_type: 'aktiebolag',
+      accounting_method: 'accrual',
+    })
+    expect(result.success).toBe(true)
+  })
+
+  it('allows enskild firma with kontantmetoden', () => {
+    const result = UpdateSettingsSchema.safeParse({
+      entity_type: 'enskild_firma',
+      accounting_method: 'cash',
     })
     expect(result.success).toBe(true)
   })
@@ -1072,6 +1696,20 @@ describe('UpdateSettingsSchema', () => {
     expect(result.success).toBe(true)
   })
 
+  it('validates tax deadline filing-profile fields', () => {
+    expect(UpdateSettingsSchema.safeParse({
+      vat_taxable_base_over_40m: true,
+      vat_has_eu_trade: true,
+      vat_filing_method: 'electronic',
+      periodisk_sammanstallning_enabled: true,
+      periodisk_sammanstallning_filing_method: 'paper',
+    }).success).toBe(true)
+    expect(UpdateSettingsSchema.safeParse({ vat_filing_method: 'fax' }).success).toBe(false)
+    expect(UpdateSettingsSchema.safeParse({
+      periodisk_sammanstallning_filing_method: 'fax',
+    }).success).toBe(false)
+  })
+
   it('rejects invalid email', () => {
     const result = UpdateSettingsSchema.safeParse({ email: 'not-email' })
     expect(result.success).toBe(false)
@@ -1080,6 +1718,238 @@ describe('UpdateSettingsSchema', () => {
   it('rejects non-integer invoice_default_days', () => {
     const result = UpdateSettingsSchema.safeParse({ invoice_default_days: 30.5 })
     expect(result.success).toBe(false)
+  })
+
+  describe('swish', () => {
+    it('accepts a Swish-företag number (123XXXXXXX)', () => {
+      const result = UpdateSettingsSchema.safeParse({ swish: '1234567890' })
+      expect(result.success).toBe(true)
+      if (result.success) expect(result.data.swish).toBe('1234567890')
+    })
+
+    it('accepts a Swedish mobile number (07XXXXXXXX)', () => {
+      const result = UpdateSettingsSchema.safeParse({ swish: '0701234567' })
+      expect(result.success).toBe(true)
+      if (result.success) expect(result.data.swish).toBe('0701234567')
+    })
+
+    it('strips whitespace and hyphens before validating', () => {
+      const result = UpdateSettingsSchema.safeParse({ swish: '123 456 78 90' })
+      expect(result.success).toBe(true)
+      if (result.success) expect(result.data.swish).toBe('1234567890')
+    })
+
+    it('rejects a non-Swish-företag, non-mobile number', () => {
+      const result = UpdateSettingsSchema.safeParse({ swish: '0123456789' })
+      expect(result.success).toBe(false)
+    })
+
+    it('accepts empty string for clearing the value', () => {
+      const result = UpdateSettingsSchema.safeParse({ swish: '' })
+      expect(result.success).toBe(true)
+    })
+
+    it('accepts invoice_show_swish toggle', () => {
+      const result = UpdateSettingsSchema.safeParse({ invoice_show_swish: false })
+      expect(result.success).toBe(true)
+    })
+  })
+
+  describe('send_invoice_reminders', () => {
+    it('accepts the kill-switch toggle', () => {
+      const result = UpdateSettingsSchema.safeParse({ send_invoice_reminders: false })
+      expect(result.success).toBe(true)
+    })
+  })
+
+  describe('reminder day thresholds', () => {
+    it('accepts integer thresholds from 1 through 365', () => {
+      const result = UpdateSettingsSchema.safeParse({
+        reminder_days_level_1: 7,
+        reminder_days_level_2: 21,
+        reminder_days_level_3: 365,
+      })
+
+      expect(result.success).toBe(true)
+    })
+
+    it.each([0, 366, 1.5])('rejects invalid threshold %s', (days) => {
+      const result = UpdateSettingsSchema.safeParse({ reminder_days_level_1: days })
+
+      expect(result.success).toBe(false)
+    })
+  })
+
+  describe('invoice_email_texts', () => {
+    it('accepts a valid nested partial', () => {
+      const result = UpdateSettingsSchema.safeParse({
+        invoice_email_texts: { sv: { body: 'Tack för din beställning!' } },
+      })
+      expect(result.success).toBe(true)
+      if (result.success) {
+        expect(result.data.invoice_email_texts).toEqual({
+          sv: { body: 'Tack för din beställning!' },
+        })
+      }
+    })
+
+    it('accepts both languages with all four fields', () => {
+      const result = UpdateSettingsSchema.safeParse({
+        invoice_email_texts: {
+          sv: {
+            subject: 'Faktura {fakturanummer}',
+            greeting: 'Hejsan,',
+            body: 'Här kommer fakturan.',
+            signoff: 'Allt gott,',
+          },
+          en: {
+            subject: 'Invoice {fakturanummer}',
+            greeting: 'Hello,',
+            body: 'Please find the invoice attached.',
+            signoff: 'Best,',
+          },
+        },
+      })
+      expect(result.success).toBe(true)
+    })
+
+    it('accepts null to clear all overrides', () => {
+      const result = UpdateSettingsSchema.safeParse({ invoice_email_texts: null })
+      expect(result.success).toBe(true)
+      if (result.success) expect(result.data.invoice_email_texts).toBeNull()
+    })
+
+    it('rejects body over 2000 characters', () => {
+      const result = UpdateSettingsSchema.safeParse({
+        invoice_email_texts: { sv: { body: 'x'.repeat(2001) } },
+      })
+      expect(result.success).toBe(false)
+    })
+
+    it('rejects subject over 200 characters', () => {
+      const result = UpdateSettingsSchema.safeParse({
+        invoice_email_texts: { sv: { subject: 'x'.repeat(201) } },
+      })
+      expect(result.success).toBe(false)
+    })
+
+    it('rejects a non-string field value', () => {
+      const result = UpdateSettingsSchema.safeParse({
+        invoice_email_texts: { sv: { subject: 123 } },
+      })
+      expect(result.success).toBe(false)
+    })
+
+    it('strips unknown keys inside a language object', () => {
+      const result = UpdateSettingsSchema.safeParse({
+        invoice_email_texts: { sv: { body: 'Hej', subjct: 'typo' } },
+      })
+      expect(result.success).toBe(true)
+      if (result.success) {
+        expect(result.data.invoice_email_texts).toEqual({ sv: { body: 'Hej' } })
+      }
+    })
+
+    it('rejects a bare string as the column value', () => {
+      const result = UpdateSettingsSchema.safeParse({ invoice_email_texts: 'Tack!' })
+      expect(result.success).toBe(false)
+    })
+  })
+
+  describe('reminder_text_overrides', () => {
+    it('accepts a valid nested partial', () => {
+      const result = UpdateSettingsSchema.safeParse({
+        reminder_text_overrides: { level_2: { body: 'Betala nu, tack.' } },
+      })
+      expect(result.success).toBe(true)
+      if (result.success) {
+        expect(result.data.reminder_text_overrides).toEqual({
+          level_2: { body: 'Betala nu, tack.' },
+        })
+      }
+    })
+
+    it('accepts all three levels with subject and body', () => {
+      const result = UpdateSettingsSchema.safeParse({
+        reminder_text_overrides: {
+          level_1: { subject: 'Påminnelse: {fakturanummer}', body: 'Vänligen betala.' },
+          level_2: { subject: 'Andra påminnelsen', body: 'Betala omgående.' },
+          level_3: { subject: 'Inkassovarning', body: 'Sista påminnelsen innan inkasso.' },
+        },
+      })
+      expect(result.success).toBe(true)
+    })
+
+    it('accepts null to clear all overrides', () => {
+      const result = UpdateSettingsSchema.safeParse({ reminder_text_overrides: null })
+      expect(result.success).toBe(true)
+      if (result.success) expect(result.data.reminder_text_overrides).toBeNull()
+    })
+
+    it('rejects body over 2000 characters', () => {
+      const result = UpdateSettingsSchema.safeParse({
+        reminder_text_overrides: { level_1: { body: 'x'.repeat(2001) } },
+      })
+      expect(result.success).toBe(false)
+    })
+
+    it('rejects subject over 200 characters', () => {
+      const result = UpdateSettingsSchema.safeParse({
+        reminder_text_overrides: { level_1: { subject: 'x'.repeat(201) } },
+      })
+      expect(result.success).toBe(false)
+    })
+
+    it('rejects a non-string field value', () => {
+      const result = UpdateSettingsSchema.safeParse({
+        reminder_text_overrides: { level_1: { subject: 123 } },
+      })
+      expect(result.success).toBe(false)
+    })
+
+    it('strips unknown keys inside a level object', () => {
+      const result = UpdateSettingsSchema.safeParse({
+        reminder_text_overrides: { level_1: { body: 'Hej', subjct: 'typo' } },
+      })
+      expect(result.success).toBe(true)
+      if (result.success) {
+        expect(result.data.reminder_text_overrides).toEqual({ level_1: { body: 'Hej' } })
+      }
+    })
+
+    it('rejects a bare string as the column value', () => {
+      const result = UpdateSettingsSchema.safeParse({ reminder_text_overrides: 'Betala!' })
+      expect(result.success).toBe(false)
+    })
+  })
+
+  describe('default_voucher_series_per_source_type', () => {
+    it('accepts a partial map that omits source types (regression: Zod 4 enum-keyed z.record is exhaustive)', () => {
+      const result = UpdateSettingsSchema.safeParse({
+        default_voucher_series_per_source_type: { manual: 'A', bank_transaction: 'C' },
+      })
+      expect(result.success).toBe(true)
+    })
+
+    it('accepts an empty map', () => {
+      expect(
+        UpdateSettingsSchema.safeParse({ default_voucher_series_per_source_type: {} }).success,
+      ).toBe(true)
+    })
+
+    it('rejects a series value that is not a single A-Z letter', () => {
+      const result = UpdateSettingsSchema.safeParse({
+        default_voucher_series_per_source_type: { manual: 'ab' },
+      })
+      expect(result.success).toBe(false)
+    })
+
+    it('rejects an unknown source_type key', () => {
+      const result = UpdateSettingsSchema.safeParse({
+        default_voucher_series_per_source_type: { not_a_source_type: 'A' },
+      })
+      expect(result.success).toBe(false)
+    })
   })
 })
 
@@ -1266,7 +2136,7 @@ describe('CreateDeadlineSchema', () => {
       deadline_type: 'tax',
       due_time: '25:00',
     })
-    // Note: regex accepts 25:00 — business logic validates actual time values
+    // Note: regex accepts 25:00: business logic validates actual time values
     // This test documents the current behavior
     const parsed = CreateDeadlineSchema.safeParse({
       title: 'Test',
@@ -1547,6 +2417,13 @@ describe('UpdateCustomerSchema', () => {
     const result = UpdateCustomerSchema.safeParse({ customer_type: 'government' })
     expect(result.success).toBe(false)
   })
+
+  it('rejects an invalid customer invoice copy address', () => {
+    const result = UpdateCustomerSchema.safeParse({
+      invoice_email_cc_addresses: ['not-an-email'],
+    })
+    expect(result.success).toBe(false)
+  })
 })
 
 describe('UpdateSupplierSchema', () => {
@@ -1561,6 +2438,39 @@ describe('UpdateSupplierSchema', () => {
       bankgiro: '999-8888',
     })
     expect(result.success).toBe(true)
+  })
+
+  // Update routes pass fields straight into .update(), where undefined keys
+  // are dropped (unchanged) and null writes NULL. An empty string from a
+  // cleared form field must therefore become null, or clearing does nothing.
+  it('maps empty-string expense account to null so clearing persists', () => {
+    const result = UpdateSupplierSchema.safeParse({ default_expense_account: '' })
+    expect(result.success).toBe(true)
+    if (result.success) {
+      expect(result.data.default_expense_account).toBeNull()
+    }
+  })
+
+  it('maps empty-string email to null so clearing persists', () => {
+    const result = UpdateSupplierSchema.safeParse({ email: '' })
+    expect(result.success).toBe(true)
+    if (result.success) {
+      expect(result.data.email).toBeNull()
+    }
+  })
+
+  it('leaves omitted fields absent', () => {
+    const result = UpdateSupplierSchema.safeParse({ name: 'New Supplier' })
+    expect(result.success).toBe(true)
+    if (result.success) {
+      expect('default_expense_account' in result.data).toBe(false)
+      expect('email' in result.data).toBe(false)
+    }
+  })
+
+  it('still rejects a malformed expense account on update', () => {
+    const result = UpdateSupplierSchema.safeParse({ default_expense_account: '54' })
+    expect(result.success).toBe(false)
   })
 
   it('rejects invalid expense account format', () => {
@@ -1642,6 +2552,36 @@ describe('UpdateAccountSchema', () => {
   it('rejects non-boolean is_active', () => {
     const result = UpdateAccountSchema.safeParse({ is_active: 'yes' })
     expect(result.success).toBe(false)
+  })
+
+  it('accepts a valid default_vat_rate (0/0.06/0.12/0.25/null)', () => {
+    expect(UpdateAccountSchema.safeParse({ default_vat_rate: 0 }).success).toBe(true)
+    expect(UpdateAccountSchema.safeParse({ default_vat_rate: 0.06 }).success).toBe(true)
+    expect(UpdateAccountSchema.safeParse({ default_vat_rate: 0.12 }).success).toBe(true)
+    expect(UpdateAccountSchema.safeParse({ default_vat_rate: 0.25 }).success).toBe(true)
+    expect(UpdateAccountSchema.safeParse({ default_vat_rate: null }).success).toBe(true)
+  })
+
+  it('rejects a default_vat_rate outside the allowed set', () => {
+    expect(UpdateAccountSchema.safeParse({ default_vat_rate: 0.2 }).success).toBe(false)
+    expect(CreateAccountSchema.safeParse({
+      account_number: '3740',
+      account_name: 'Öres- och kronutjämning',
+      account_type: 'revenue',
+      normal_balance: 'debit',
+      default_vat_rate: 0.5,
+    }).success).toBe(false)
+  })
+
+  it('accepts supported account VAT treatments and rejects unknown values', () => {
+    expect(UpdateAccountSchema.safeParse({
+      default_vat_treatment: 'reverse_charge_eu_goods',
+    }).success).toBe(true)
+    expect(UpdateAccountSchema.safeParse({
+      default_vat_treatment: 'reverse_charge_non_eu_services',
+    }).success).toBe(true)
+    expect(UpdateAccountSchema.safeParse({ default_vat_treatment: null }).success).toBe(true)
+    expect(UpdateAccountSchema.safeParse({ default_vat_treatment: 'eu_purchase' }).success).toBe(false)
   })
 })
 
@@ -1738,6 +2678,31 @@ describe('CorrectJournalEntrySchema', () => {
       lines: [
         validJournalEntryLine({ account_number: '62' }),
         validJournalEntryLine({ account_number: '1930' }),
+      ],
+    })
+    expect(result.success).toBe(false)
+  })
+
+  it('accepts an optional description and trims it', () => {
+    const result = CorrectJournalEntrySchema.safeParse({
+      description: '  Rättelse: Skulder till närstående personer, kortfristig del  ',
+      lines: [
+        validJournalEntryLine({ account_number: '6200', debit_amount: 500, credit_amount: 0 }),
+        validJournalEntryLine({ account_number: '1930', debit_amount: 0, credit_amount: 500 }),
+      ],
+    })
+    expect(result.success).toBe(true)
+    if (result.success) {
+      expect(result.data.description).toBe('Rättelse: Skulder till närstående personer, kortfristig del')
+    }
+  })
+
+  it('rejects a blank description (omit it to use the server fallback)', () => {
+    const result = CorrectJournalEntrySchema.safeParse({
+      description: '   ',
+      lines: [
+        validJournalEntryLine({ account_number: '6200', debit_amount: 500, credit_amount: 0 }),
+        validJournalEntryLine({ account_number: '1930', debit_amount: 0, credit_amount: 500 }),
       ],
     })
     expect(result.success).toBe(false)
@@ -1980,5 +2945,170 @@ describe('Integration with test helpers', () => {
     }
     const result = CreateSupplierInvoiceSchema.safeParse(supplierInvoiceData)
     expect(result.success).toBe(true)
+  })
+})
+
+// ============================================================
+// Employee bank-account validation (CreateEmployeeSchema)
+// ============================================================
+
+describe('CreateEmployeeSchema bank details', () => {
+  const baseEmployee = {
+    first_name: 'Anna',
+    last_name: 'Andersson',
+    personnummer: '199001011234',
+    employment_type: 'employee' as const,
+    employment_start: '2026-01-01',
+    salary_type: 'monthly' as const,
+    monthly_salary: 30000,
+    f_skatt_status: 'a_skatt' as const,
+    is_sidoinkomst: false,
+    tax_table_number: 33,
+    tax_municipality: 'Stockholm',
+  }
+
+  it('accepts an employee with no bank details', () => {
+    const result = CreateEmployeeSchema.safeParse(baseEmployee)
+    expect(result.success).toBe(true)
+  })
+
+  it('accepts a valid clearing + account pair', () => {
+    const result = CreateEmployeeSchema.safeParse({
+      ...baseEmployee,
+      clearing_number: '6000',
+      bank_account_number: '1234567',
+    })
+    expect(result.success).toBe(true)
+  })
+
+  it('accepts a 5-digit Swedbank clearing', () => {
+    const result = CreateEmployeeSchema.safeParse({
+      ...baseEmployee,
+      clearing_number: '83279',
+      bank_account_number: '1234567',
+    })
+    expect(result.success).toBe(true)
+  })
+
+  it('rejects a malformed clearing number', () => {
+    const result = CreateEmployeeSchema.safeParse({
+      ...baseEmployee,
+      clearing_number: '12',
+      bank_account_number: '1234567',
+    })
+    expect(result.success).toBe(false)
+    if (!result.success) {
+      expect(result.error.issues.some((i) => i.path.includes('clearing_number'))).toBe(true)
+    }
+  })
+
+  it('rejects a clearing without an account', () => {
+    const result = CreateEmployeeSchema.safeParse({
+      ...baseEmployee,
+      clearing_number: '6000',
+    })
+    expect(result.success).toBe(false)
+    if (!result.success) {
+      expect(result.error.issues.some((i) => i.path.includes('bank_account_number'))).toBe(true)
+    }
+  })
+})
+
+describe('CreateRecurringScheduleSchema send_hour', () => {
+  const base = {
+    customer_id: '550e8400-e29b-41d4-a716-446655440000',
+    name: 'Retainer',
+    day_of_month: 15,
+    items: [{ description: 'Service', quantity: 1, unit_price: 1000 }],
+  }
+
+  it('defaults send_hour to 8 when omitted', () => {
+    const result = CreateRecurringScheduleSchema.safeParse(base)
+    expect(result.success).toBe(true)
+    if (result.success) expect(result.data.send_hour).toBe(8)
+  })
+
+  it('accepts a valid send_hour', () => {
+    const result = CreateRecurringScheduleSchema.safeParse({ ...base, send_hour: 14 })
+    expect(result.success).toBe(true)
+    if (result.success) expect(result.data.send_hour).toBe(14)
+  })
+
+  it('rejects an out-of-range send_hour', () => {
+    expect(CreateRecurringScheduleSchema.safeParse({ ...base, send_hour: 24 }).success).toBe(false)
+    expect(CreateRecurringScheduleSchema.safeParse({ ...base, send_hour: -1 }).success).toBe(false)
+  })
+})
+
+describe('CreateRecurringScheduleSchema interval_months', () => {
+  const base = {
+    customer_id: '550e8400-e29b-41d4-a716-446655440000',
+    name: 'Retainer',
+    day_of_month: 15,
+    items: [{ description: 'Service', quantity: 1, unit_price: 1000 }],
+  }
+
+  it('defaults interval_months to 1 (monthly) when omitted', () => {
+    const result = CreateRecurringScheduleSchema.safeParse(base)
+    expect(result.success).toBe(true)
+    if (result.success) expect(result.data.interval_months).toBe(1)
+  })
+
+  it('accepts quarterly, half-yearly and yearly intervals', () => {
+    for (const interval of [3, 6, 12]) {
+      const result = CreateRecurringScheduleSchema.safeParse({ ...base, interval_months: interval })
+      expect(result.success).toBe(true)
+      if (result.success) expect(result.data.interval_months).toBe(interval)
+    }
+  })
+
+  it('rejects out-of-range or fractional intervals', () => {
+    expect(CreateRecurringScheduleSchema.safeParse({ ...base, interval_months: 0 }).success).toBe(false)
+    expect(CreateRecurringScheduleSchema.safeParse({ ...base, interval_months: 13 }).success).toBe(false)
+    expect(CreateRecurringScheduleSchema.safeParse({ ...base, interval_months: 1.5 }).success).toBe(false)
+  })
+})
+
+describe('CreateSalaryLineItemSchema: derived-only item types', () => {
+  it("rejects manual 'oresavrundning' lines (only the calculator may write them)", async () => {
+    const { CreateSalaryLineItemSchema, UpdateSalaryLineItemSchema } = await import('../schemas')
+    const base = {
+      salary_run_employee_id: '3f0a2f60-0000-4000-8000-000000000001',
+      description: 'Öresavrundning',
+      amount: 0.4,
+    }
+    expect(
+      CreateSalaryLineItemSchema.safeParse({ ...base, item_type: 'oresavrundning' }).success,
+    ).toBe(false)
+    expect(
+      CreateSalaryLineItemSchema.safeParse({ ...base, item_type: 'bonus' }).success,
+    ).toBe(true)
+    expect(UpdateSalaryLineItemSchema.safeParse({ item_type: 'oresavrundning' }).success).toBe(false)
+    expect(UpdateSalaryLineItemSchema.safeParse({ item_type: 'bonus' }).success).toBe(true)
+  })
+})
+
+describe('HouseworkTypeSchema (articles.housework_type)', () => {
+  it('stores a Skatteverket work-type code upper-cased', () => {
+    expect(HouseworkTypeSchema.parse('stad')).toBe('STAD')
+    expect(HouseworkTypeSchema.parse('BYGG')).toBe('BYGG')
+  })
+
+  it('accepts the bare kind ROT / RUT (deduction only, no arbetstyp pre-fill)', () => {
+    expect(HouseworkTypeSchema.parse('rut')).toBe('RUT')
+    expect(HouseworkTypeSchema.parse('ROT')).toBe('ROT')
+  })
+
+  it('treats empty string as clear and passes null/undefined through', () => {
+    expect(HouseworkTypeSchema.parse('')).toBeNull()
+    expect(HouseworkTypeSchema.parse('   ')).toBeNull()
+    expect(HouseworkTypeSchema.parse(null)).toBeNull()
+    expect(HouseworkTypeSchema.parse(undefined)).toBeUndefined()
+  })
+
+  it('rejects values the invoice editor could never interpret', () => {
+    for (const bad of ['1', '0', 'Ja', 'SNICKERI', 'RUT-städning']) {
+      expect(HouseworkTypeSchema.safeParse(bad).success).toBe(false)
+    }
   })
 })

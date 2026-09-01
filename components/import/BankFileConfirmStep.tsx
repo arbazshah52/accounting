@@ -1,40 +1,97 @@
 'use client'
 
-import { useState } from 'react'
+import { useState, useEffect, useMemo, useRef } from 'react'
+import { useAccounts } from '@/lib/reference-data/hooks'
+import { useTranslations } from 'next-intl'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
-import { Badge } from '@/components/ui/badge'
-import { Checkbox } from '@/components/ui/checkbox'
 import { Label } from '@/components/ui/label'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import {
   ArrowLeft,
   Loader2,
   Play,
   FileText,
-  AlertTriangle,
   Link2,
   Calendar,
+  Landmark,
+  AlertTriangle,
 } from 'lucide-react'
 import { formatCurrency } from '@/lib/utils'
-import type { BankFileParseResult } from '@/lib/import/bank-file/types'
+import { summarizeByCurrency } from '@/lib/import/bank-file/currency-summary'
+import type { BankFileParseResult, BankFileDuplicateInfo } from '@/lib/import/bank-file/types'
+
+interface BankAccount {
+  account_number: string
+  account_name: string
+}
 
 interface BankFileConfirmStepProps {
   parseResult: BankFileParseResult
-  onExecute: (options: { skip_duplicates: boolean; auto_categorize: boolean }) => void
+  duplicateInfo?: BankFileDuplicateInfo | null
+  onExecute: (options: { skip_duplicates: boolean; auto_categorize: boolean; settlement_account?: string }) => void
   onBack: () => void
   isLoading: boolean
 }
 
 export default function BankFileConfirmStep({
   parseResult,
+  duplicateInfo,
   onExecute,
   onBack,
   isLoading,
 }: BankFileConfirmStepProps) {
-  const [skipDuplicates, setSkipDuplicates] = useState(true)
+  const t = useTranslations('transactions')
+  const { transactions, stats, date_from, date_to, issues } = parseResult
+  const refsCount = transactions.filter((tx) => tx.reference).length
+  const warnings = issues.filter((i) => i.severity === 'warning')
+  // Same per-currency grouping as the preview step: parser-level totals sum
+  // across currencies, which misleads on Wise/camt.053 multi-currency files.
+  const currencyTotals = summarizeByCurrency(transactions)
+  // Advisory: clamp so a stale preview can never produce a negative CTA
+  // count. Execute stays authoritative; the copy says rows are skipped
+  // automatically rather than promising an exact final number.
+  const duplicateCount = Math.min(Math.max(duplicateInfo?.duplicate_count ?? 0, 0), stats.parsed_rows)
 
-  const { transactions, stats, date_from, date_to, format_name } = parseResult
-  const refsCount = transactions.filter((t) => t.reference).length
+  const [selectedAccount, setSelectedAccount] = useState('1930')
+  // Active 19xx accounts from the session-cached chart (lib/reference-data):
+  // the account select is populated on the first paint.
+  const { accounts } = useAccounts()
+  const bankAccounts = useMemo<BankAccount[]>(
+    () =>
+      accounts
+        .filter((a) => a.account_number >= '1900' && a.account_number <= '1999')
+        .sort((a, b) => a.account_number.localeCompare(b.account_number))
+        .map((a) => ({ account_number: a.account_number, account_name: a.account_name })),
+    [accounts],
+  )
+  // Default to 1930 if available, otherwise the first account (once).
+  const defaultedRef = useRef(false)
+  useEffect(() => {
+    if (defaultedRef.current || bankAccounts.length === 0) return
+    defaultedRef.current = true
+    const has1930 = bankAccounts.some((a) => a.account_number === '1930')
+    if (!has1930) setSelectedAccount(bankAccounts[0].account_number)
+  }, [bankAccounts])
+
+  if (isLoading) {
+    return (
+      <div className="flex flex-col items-center justify-center py-24 space-y-6">
+        <div className="relative">
+          <Loader2 className="h-12 w-12 animate-spin text-primary" />
+        </div>
+        <div className="text-center space-y-2">
+          <p className="text-lg font-medium">Importerar transaktioner...</p>
+          <p className="text-sm text-muted-foreground">
+            {stats.parsed_rows} transaktioner bearbetas
+          </p>
+        </div>
+        <div className="w-48 h-1 bg-muted rounded-full overflow-hidden">
+          <div className="h-full bg-primary rounded-full animate-pulse" style={{ width: '60%' }} />
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="space-y-6">
@@ -54,7 +111,12 @@ export default function BankFileConfirmStep({
                 <FileText className="h-4 w-4" />
                 <span className="text-xs">Transaktioner</span>
               </div>
-              <p className="text-xl font-bold">{stats.parsed_rows}</p>
+              <p className="text-xl font-display tabular-nums">{stats.parsed_rows}</p>
+              {stats.skipped_rows > 0 && (
+                <p className="text-xs text-muted-foreground mt-1">
+                  {stats.skipped_rows} rader hoppades över
+                </p>
+              )}
             </div>
 
             <div className="p-4 bg-muted/50 rounded-lg">
@@ -63,83 +125,129 @@ export default function BankFileConfirmStep({
                 <span className="text-xs">Period</span>
               </div>
               <p className="text-sm font-medium">
-                {date_from} – {date_to}
+                {date_from}: {date_to}
               </p>
             </div>
 
             <div className="p-4 bg-muted/50 rounded-lg">
-              <div className="flex items-center gap-2 text-green-600 mb-1">
+              <div className="flex items-center gap-2 text-muted-foreground mb-1">
                 <span className="text-xs">Inkomster</span>
               </div>
-              <p className="text-xl font-bold text-green-600">
-                {formatCurrency(stats.total_income)}
-              </p>
+              {(currencyTotals.length ? currencyTotals : [{ currency: 'SEK', total_income: 0, total_expenses: 0 }]).map((row) => (
+                <p key={row.currency} className="text-xl font-display tabular-nums">
+                  {formatCurrency(row.total_income, row.currency)}
+                </p>
+              ))}
             </div>
 
             <div className="p-4 bg-muted/50 rounded-lg">
-              <div className="flex items-center gap-2 text-red-600 mb-1">
+              <div className="flex items-center gap-2 text-muted-foreground mb-1">
                 <span className="text-xs">Utgifter</span>
               </div>
-              <p className="text-xl font-bold text-red-600">
-                {formatCurrency(stats.total_expenses)}
+              {(currencyTotals.length ? currencyTotals : [{ currency: 'SEK', total_income: 0, total_expenses: 0 }]).map((row) => (
+                <p key={row.currency} className="text-xl font-display tabular-nums">
+                  {formatCurrency(row.total_expenses, row.currency)}
+                </p>
+              ))}
+            </div>
+          </div>
+
+          {/* Bank account selector */}
+          {bankAccounts.length > 1 && (
+            <div className="space-y-2">
+              <Label className="flex items-center gap-2">
+                <Landmark className="h-4 w-4 text-muted-foreground" />
+                Bankkonto
+              </Label>
+              <Select value={selectedAccount} onValueChange={setSelectedAccount}>
+                <SelectTrigger className="w-full sm:w-72">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {bankAccounts.map((account) => (
+                    <SelectItem key={account.account_number} value={account.account_number}>
+                      <span className="font-mono">{account.account_number}</span>
+                      {' '}
+                      {account.account_name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">
+                Välj vilket bankkonto transaktionerna ska bokföras mot.
               </p>
             </div>
-          </div>
+          )}
 
           {/* Additional info */}
-          <div className="flex flex-wrap gap-2">
-            <Badge variant="secondary">Format: {format_name}</Badge>
-            {refsCount > 0 && (
-              <Badge variant="outline" className="text-blue-600 border-blue-300">
-                <Link2 className="mr-1 h-3 w-3" />
-                {refsCount} med OCR/referens
-              </Badge>
-            )}
-          </div>
-
-          {/* Options */}
-          <div className="border rounded-lg p-4 space-y-4">
-            <h3 className="text-sm font-medium">Importinställningar</h3>
-
-            <div className="flex items-center space-x-3">
-              <Checkbox
-                id="skip-duplicates"
-                checked={skipDuplicates}
-                onCheckedChange={(checked) => setSkipDuplicates(checked === true)}
-              />
-              <div>
-                <Label htmlFor="skip-duplicates" className="text-sm font-medium cursor-pointer">
-                  Hoppa över dubletter
-                </Label>
-                <p className="text-xs text-muted-foreground">
-                  Transaktioner som redan finns i systemet importeras inte igen
-                </p>
-              </div>
+          {refsCount > 0 && (
+            <div className="flex items-center gap-2 text-xs text-muted-foreground">
+              <Link2 className="h-3 w-3" />
+              {refsCount} med OCR/referens
             </div>
-
-          </div>
-
-          {/* Warning note */}
-          <div className="flex gap-3 p-3 bg-yellow-50 dark:bg-yellow-950/20 border border-yellow-200 dark:border-yellow-800 rounded-lg">
-            <AlertTriangle className="h-4 w-4 text-yellow-600 flex-shrink-0 mt-0.5" />
-            <p className="text-sm text-muted-foreground">
-              Importerade transaktioner visas som &quot;obokförda&quot; på
-              transaktionssidan. Du kan bokföra dem manuellt efteråt.
-            </p>
-          </div>
+          )}
         </CardContent>
       </Card>
 
+      {/* Duplicate rows: repeated here because the generic_csv path skips the
+          preview step where the same card is shown. Advisory: ingest skips
+          them automatically at execute. */}
+      {duplicateCount > 0 && (
+        <Card>
+          <CardHeader className="py-3">
+            <CardTitle className="text-sm flex items-center gap-2 text-warning">
+              <AlertTriangle className="h-4 w-4" />
+              {t('import_duplicate_rows_title', { count: duplicateCount })}
+            </CardTitle>
+            <CardDescription>
+              {t('import_duplicate_rows_body')}
+            </CardDescription>
+          </CardHeader>
+        </Card>
+      )}
+
+      {/* Skipped rows: surfaced here because the manual-mapping path skips the
+          preview step where these warnings would otherwise be shown. */}
+      {warnings.length > 0 && (
+        <Card>
+          <CardHeader className="py-3">
+            <CardTitle className="text-sm flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-warning" />
+              {warnings.length} {warnings.length === 1 ? 'rad' : 'rader'} hoppades över
+            </CardTitle>
+            <CardDescription>
+              Dessa rader kunde inte läsas och importeras inte. Kontrollera att inga transaktioner saknas.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="pt-0">
+            <div className="space-y-1 max-h-32 overflow-y-auto">
+              {warnings.slice(0, 10).map((issue, i) => (
+                <p key={i} className="text-xs text-muted-foreground">
+                  Rad {issue.row}: {issue.message}
+                </p>
+              ))}
+              {warnings.length > 10 && (
+                <p className="text-xs text-muted-foreground font-medium">
+                  …och {warnings.length - 10} till
+                </p>
+              )}
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
       {/* Actions */}
-      <div className="flex justify-between">
-        <Button variant="outline" onClick={onBack} disabled={isLoading}>
+      <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-between">
+        <Button variant="outline" className="min-h-11" onClick={onBack} disabled={isLoading}>
           <ArrowLeft className="mr-2 h-4 w-4" />
           Tillbaka
         </Button>
         <Button
+          className="min-h-11"
           onClick={() => onExecute({
-            skip_duplicates: skipDuplicates,
+            skip_duplicates: true,
             auto_categorize: false,
+            settlement_account: selectedAccount !== '1930' ? selectedAccount : undefined,
           })}
           disabled={isLoading}
         >
@@ -151,7 +259,7 @@ export default function BankFileConfirmStep({
           ) : (
             <>
               <Play className="mr-2 h-4 w-4" />
-              Importera {stats.parsed_rows} transaktioner
+              Importera {stats.parsed_rows - duplicateCount} transaktioner
             </>
           )}
         </Button>

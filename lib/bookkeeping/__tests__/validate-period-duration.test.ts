@@ -48,10 +48,60 @@ describe('validatePeriodDuration', () => {
     )
   })
 
-  it('returns error when start is not 1st of month', () => {
+  it('returns error when start is not 1st of month (default)', () => {
     expect(validatePeriodDuration('2025-01-15', '2025-12-31')).toBe(
       'Period start must be the 1st of a month'
     )
+  })
+
+  it('returns error when start is not 1st of month (isFirstPeriod: false)', () => {
+    expect(validatePeriodDuration('2025-03-25', '2025-12-31', { isFirstPeriod: false })).toBe(
+      'Period start must be the 1st of a month'
+    )
+  })
+
+  it('allows mid-month start for first fiscal period', () => {
+    expect(validatePeriodDuration('2025-03-25', '2025-12-31', { isFirstPeriod: true })).toBeNull()
+  })
+
+  it('allows mid-month start for first period (July)', () => {
+    expect(validatePeriodDuration('2025-07-15', '2025-12-31', { isFirstPeriod: true })).toBeNull()
+  })
+
+  it('still allows day-1 start for first period (6 months)', () => {
+    expect(validatePeriodDuration('2025-07-01', '2025-12-31', { isFirstPeriod: true })).toBeNull()
+  })
+
+  it('enforces end-of-month even for first period', () => {
+    expect(validatePeriodDuration('2025-03-25', '2025-12-15', { isFirstPeriod: true })).toBe(
+      'Period end must be the last day of a month'
+    )
+  })
+
+  it('enforces 18-month max for first period with mid-month start', () => {
+    const result = validatePeriodDuration('2025-01-15', '2026-12-31', { isFirstPeriod: true })
+    expect(result).toContain('months')
+    expect(result).toContain('18 months')
+  })
+
+  // BFL 3 kap 3 § sets NO minimum for a first räkenskapsår: it may be
+  // "hur kort som helst" (Bolagsverket). A 6-month floor here blocked an
+  // autumn-registered AB from shortening its first year to Dec 31 for an
+  // early årsredovisning (real customer case 2026-07-25).
+  it('allows a short first period (3 months, autumn registration to Dec 31)', () => {
+    expect(validatePeriodDuration('2025-10-01', '2025-12-31', { isFirstPeriod: true })).toBeNull()
+  })
+
+  it('allows a very short first period (2 months, mid-month start)', () => {
+    expect(validatePeriodDuration('2026-03-25', '2026-05-31', { isFirstPeriod: true })).toBeNull()
+  })
+
+  it('allows exactly 6 months for first period', () => {
+    expect(validatePeriodDuration('2026-07-01', '2026-12-31', { isFirstPeriod: true })).toBeNull()
+  })
+
+  it('realistic customer case: 2026-03-25 to 2027-02-28', () => {
+    expect(validatePeriodDuration('2026-03-25', '2027-02-28', { isFirstPeriod: true })).toBeNull()
   })
 
   it('returns error when end is not last day of month', () => {

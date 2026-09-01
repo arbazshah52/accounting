@@ -1,44 +1,25 @@
 'use client'
 
+import { useMemo } from 'react'
+import { useAccounts } from '@/lib/reference-data/hooks'
 import { useForm, Controller } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
+import { useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { Loader2 } from 'lucide-react'
-import type { CreateSupplierInput, SupplierType } from '@/types'
-
-const schema = z.object({
-  name: z.string().min(1, 'Namn krävs'),
-  supplier_type: z.enum(['swedish_business', 'eu_business', 'non_eu_business']),
-  email: z.string().email('Ogiltig e-postadress').optional().or(z.literal('')),
-  phone: z.string().optional(),
-  address_line1: z.string().optional(),
-  address_line2: z.string().optional(),
-  postal_code: z.string().optional(),
-  city: z.string().optional(),
-  country: z.string().optional(),
-  org_number: z.string().optional(),
-  vat_number: z.string().optional(),
-  bankgiro: z.string().optional(),
-  plusgiro: z.string().optional(),
-  iban: z.string().optional(),
-  bic: z.string().optional(),
-  default_expense_account: z.string().optional(),
-  default_payment_terms: z.number().min(1).optional(),
-  default_currency: z.string().optional(),
-  notes: z.string().optional(),
-})
-
-type FormData = z.infer<typeof schema>
+import { Loader2, Lock, X } from 'lucide-react'
+import AccountCombobox from '@/components/bookkeeping/AccountCombobox'
+import { useCanWrite } from '@/lib/hooks/use-can-write'
+import type { CreateSupplierInput } from '@/types'
 
 interface SupplierFormProps {
   onSubmit: (data: CreateSupplierInput) => Promise<void>
   isLoading: boolean
-  initialData?: Partial<FormData>
+  initialData?: Partial<CreateSupplierInput>
 }
 
 export default function SupplierForm({
@@ -46,6 +27,51 @@ export default function SupplierForm({
   isLoading,
   initialData,
 }: SupplierFormProps) {
+  const { canWrite } = useCanWrite()
+  const t = useTranslations('form_supplier')
+  // Chart of accounts from the session cache (lib/reference-data): the
+  // konto combobox is populated on the first paint; without the chart it
+  // still accepts a typed 4-digit number.
+  const { accounts } = useAccounts()
+
+  // The default account seeds expense lines on supplier invoices, so the
+  // browsable list is cost classes 4-7. Any other 4-digit number can still be
+  // typed in; the API only enforces the format.
+  const expenseAccounts = useMemo(
+    () => accounts.filter((a) => a.account_class >= 4 && a.account_class <= 7),
+    [accounts]
+  )
+  const accountNameByNumber = useMemo(
+    () => new Map(accounts.map((a) => [a.account_number, a.account_name])),
+    [accounts]
+  )
+
+  const schema = useMemo(() => z.object({
+    name: z.string().min(1, t('name_required')),
+    supplier_type: z.enum(['swedish_business', 'eu_business', 'non_eu_business']),
+    email: z.string().email(t('email_invalid')).optional().or(z.literal('')),
+    phone: z.string().optional(),
+    address_line1: z.string().optional(),
+    address_line2: z.string().optional(),
+    postal_code: z.string().optional(),
+    city: z.string().optional(),
+    country: z.string().optional(),
+    org_number: z.string().optional(),
+    vat_number: z.string().optional(),
+    bankgiro: z.string().optional(),
+    plusgiro: z.string().optional(),
+    iban: z.string().optional(),
+    bic: z.string().optional(),
+    clearing_number: z.string().optional(),
+    account_number: z.string().optional(),
+    default_expense_account: z.string().optional(),
+    default_payment_terms: z.number().min(1).optional(),
+    default_currency: z.string().optional(),
+    notes: z.string().optional(),
+  }), [t])
+
+  type FormData = z.infer<typeof schema>
+
   const {
     register,
     handleSubmit,
@@ -68,6 +94,8 @@ export default function SupplierForm({
       plusgiro: initialData?.plusgiro || '',
       iban: initialData?.iban || '',
       bic: initialData?.bic || '',
+      clearing_number: initialData?.clearing_number || '',
+      account_number: initialData?.account_number || '',
       default_expense_account: initialData?.default_expense_account || '',
       default_payment_terms: initialData?.default_payment_terms || 30,
       default_currency: initialData?.default_currency || 'SEK',
@@ -75,30 +103,29 @@ export default function SupplierForm({
     },
   })
 
+  // Empty strings go through as-is: the API schemas normalize them (dropped on
+  // create, null on update so a cleared field actually clears the column).
   const onFormSubmit = (data: FormData) => {
-    onSubmit({
-      ...data,
-      email: data.email || undefined,
-    })
+    onSubmit(data)
   }
 
   return (
     <form onSubmit={handleSubmit(onFormSubmit)} className="space-y-6">
       {/* Supplier Type */}
       <div className="space-y-2">
-        <Label>Leverantörstyp *</Label>
+        <Label>{t('type_label')}</Label>
         <Controller
           name="supplier_type"
           control={control}
           render={({ field }) => (
-            <Select value={field.value} onValueChange={field.onChange}>
+            <Select value={field.value} onValueChange={(v) => { if (v) field.onChange(v) }}>
               <SelectTrigger>
-                <SelectValue placeholder="Välj typ" />
+                <SelectValue placeholder={t('type_label')} />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="swedish_business">Svenskt företag</SelectItem>
-                <SelectItem value="eu_business">EU-företag</SelectItem>
-                <SelectItem value="non_eu_business">Företag utanför EU</SelectItem>
+                <SelectItem value="swedish_business">{t('type_swedish_business')}</SelectItem>
+                <SelectItem value="eu_business">{t('type_eu_business')}</SelectItem>
+                <SelectItem value="non_eu_business">{t('type_non_eu_business')}</SelectItem>
               </SelectContent>
             </Select>
           )}
@@ -107,10 +134,10 @@ export default function SupplierForm({
 
       {/* Name */}
       <div className="space-y-2">
-        <Label htmlFor="name">Namn *</Label>
+        <Label htmlFor="name">{t('name_label')}</Label>
         <Input
           id="name"
-          placeholder="Leverantörens namn"
+          placeholder={t('name_placeholder')}
           {...register('name')}
         />
         {errors.name && (
@@ -119,13 +146,13 @@ export default function SupplierForm({
       </div>
 
       {/* Contact */}
-      <div className="grid grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className="space-y-2">
-          <Label htmlFor="email">E-post</Label>
+          <Label htmlFor="email">{t('email_label')}</Label>
           <Input
             id="email"
             type="email"
-            placeholder="fakturor@foretag.se"
+            placeholder={t('email_placeholder')}
             {...register('email')}
           />
           {errors.email && (
@@ -133,7 +160,7 @@ export default function SupplierForm({
           )}
         </div>
         <div className="space-y-2">
-          <Label htmlFor="phone">Telefon</Label>
+          <Label htmlFor="phone">{t('phone_label')}</Label>
           <Input
             id="phone"
             placeholder="+46 8 123 45 67"
@@ -144,21 +171,21 @@ export default function SupplierForm({
 
       {/* Business info */}
       <div className="space-y-4 pt-4 border-t">
-        <h3 className="font-medium">Företagsuppgifter</h3>
-        <div className="grid grid-cols-2 gap-4">
+        <h3>{t('business_section')}</h3>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div className="space-y-2">
-            <Label htmlFor="org_number">Organisationsnummer</Label>
+            <Label htmlFor="org_number">{t('org_number_label')}</Label>
             <Input
               id="org_number"
-              placeholder="XXXXXX-XXXX"
+              placeholder={t('org_number_placeholder')}
               {...register('org_number')}
             />
           </div>
           <div className="space-y-2">
-            <Label htmlFor="vat_number">VAT-nummer</Label>
+            <Label htmlFor="vat_number">{t('vat_label')}</Label>
             <Input
               id="vat_number"
-              placeholder="SE123456789001"
+              placeholder={t('vat_placeholder_se')}
               {...register('vat_number')}
             />
           </div>
@@ -167,26 +194,26 @@ export default function SupplierForm({
 
       {/* Address */}
       <div className="space-y-4 pt-4 border-t">
-        <h3 className="font-medium">Adress</h3>
+        <h3>{t('address_section')}</h3>
         <div className="space-y-2">
-          <Label htmlFor="address_line1">Gatuadress</Label>
+          <Label htmlFor="address_line1">{t('street_label')}</Label>
           <Input
             id="address_line1"
             placeholder="Storgatan 1"
             {...register('address_line1')}
           />
         </div>
-        <div className="grid grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div className="space-y-2">
-            <Label htmlFor="postal_code">Postnummer</Label>
+            <Label htmlFor="postal_code">{t('postal_label')}</Label>
             <Input id="postal_code" placeholder="123 45" {...register('postal_code')} />
           </div>
           <div className="space-y-2">
-            <Label htmlFor="city">Ort</Label>
+            <Label htmlFor="city">{t('city_label')}</Label>
             <Input id="city" placeholder="Stockholm" {...register('city')} />
           </div>
           <div className="space-y-2">
-            <Label htmlFor="country">Land</Label>
+            <Label htmlFor="country">{t('country_label')}</Label>
             <Input id="country" placeholder="SE" {...register('country')} />
           </div>
         </div>
@@ -194,24 +221,34 @@ export default function SupplierForm({
 
       {/* Payment details */}
       <div className="space-y-4 pt-4 border-t">
-        <h3 className="font-medium">Betalningsuppgifter</h3>
-        <div className="grid grid-cols-2 gap-4">
+        <h3>{t('payment_section')}</h3>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div className="space-y-2">
-            <Label htmlFor="bankgiro">Bankgiro</Label>
-            <Input id="bankgiro" placeholder="XXX-XXXX" {...register('bankgiro')} />
+            <Label htmlFor="bankgiro">{t('bankgiro_label')}</Label>
+            <Input id="bankgiro" placeholder={t('bankgiro_placeholder')} {...register('bankgiro')} />
           </div>
           <div className="space-y-2">
-            <Label htmlFor="plusgiro">Plusgiro</Label>
+            <Label htmlFor="plusgiro">{t('plusgiro_label')}</Label>
             <Input id="plusgiro" placeholder="XXXXXXX-X" {...register('plusgiro')} />
           </div>
         </div>
-        <div className="grid grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div className="space-y-2">
-            <Label htmlFor="iban">IBAN</Label>
-            <Input id="iban" placeholder="SE00 0000 0000 0000 0000 0000" {...register('iban')} />
+            <Label htmlFor="clearing_number">{t('clearing_label')}</Label>
+            <Input id="clearing_number" placeholder="XXXX" {...register('clearing_number')} />
           </div>
           <div className="space-y-2">
-            <Label htmlFor="bic">BIC/SWIFT</Label>
+            <Label htmlFor="account_number">{t('account_number_label')}</Label>
+            <Input id="account_number" placeholder="XXXXXXXXX" {...register('account_number')} />
+          </div>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="space-y-2">
+            <Label htmlFor="iban">{t('iban_label')}</Label>
+            <Input id="iban" placeholder={t('iban_placeholder')} {...register('iban')} />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="bic">{t('swift_label')}</Label>
             <Input id="bic" placeholder="SWEDSESS" {...register('bic')} />
           </div>
         </div>
@@ -219,19 +256,39 @@ export default function SupplierForm({
 
       {/* Defaults */}
       <div className="space-y-4 pt-4 border-t">
-        <h3 className="font-medium">Standardvärden</h3>
-        <div className="grid grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div className="space-y-2">
-            <Label htmlFor="default_expense_account">Kostnadskonto</Label>
-            <Input
-              id="default_expense_account"
-              placeholder="5010"
-              {...register('default_expense_account')}
+            <Label>{t('default_account_label')}</Label>
+            <Controller
+              name="default_expense_account"
+              control={control}
+              render={({ field }) => (
+                <div className="flex items-start gap-1">
+                  <div className="min-w-0 flex-1">
+                    <AccountCombobox
+                      value={field.value || ''}
+                      accounts={expenseAccounts}
+                      onChange={field.onChange}
+                      selectedName={accountNameByNumber.get(field.value || '')}
+                    />
+                  </div>
+                  {field.value ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      aria-label={t('default_account_clear')}
+                      onClick={() => field.onChange('')}
+                    >
+                      <X className="h-4 w-4" />
+                    </Button>
+                  ) : null}
+                </div>
+              )}
             />
-            <p className="text-xs text-muted-foreground">Standardkonto för denna leverantör</p>
           </div>
           <div className="space-y-2">
-            <Label htmlFor="payment_terms">Betalningsvillkor (dagar)</Label>
+            <Label htmlFor="payment_terms">{t('default_payment_terms_label')}</Label>
             <Input
               id="payment_terms"
               type="number"
@@ -239,12 +296,12 @@ export default function SupplierForm({
             />
           </div>
           <div className="space-y-2">
-            <Label htmlFor="default_currency">Valuta</Label>
+            <Label htmlFor="default_currency">{t('default_currency_label')}</Label>
             <Controller
               name="default_currency"
               control={control}
               render={({ field }) => (
-                <Select value={field.value} onValueChange={field.onChange}>
+                <Select value={field.value} onValueChange={(v) => { if (v) field.onChange(v) }}>
                   <SelectTrigger>
                     <SelectValue />
                   </SelectTrigger>
@@ -265,24 +322,33 @@ export default function SupplierForm({
 
       {/* Notes */}
       <div className="space-y-2">
-        <Label htmlFor="notes">Anteckningar</Label>
+        <Label htmlFor="notes">{t('notes_label')}</Label>
         <Textarea
           id="notes"
-          placeholder="Interna anteckningar..."
+          placeholder={t('notes_placeholder')}
           {...register('notes')}
         />
       </div>
 
       {/* Submit */}
       <div className="flex justify-end gap-2">
-        <Button type="submit" disabled={isLoading}>
+        <Button
+          type="submit"
+          disabled={isLoading || !canWrite}
+          title={!canWrite ? t('viewer_disabled_tooltip') : undefined}
+        >
           {isLoading ? (
             <>
               <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-              Sparar...
+              {t('submit_saving')}
+            </>
+          ) : !canWrite ? (
+            <>
+              <Lock className="mr-2 h-4 w-4" />
+              {t('submit_save')}
             </>
           ) : (
-            'Spara leverantör'
+            t('submit_save')
           )}
         </Button>
       </div>

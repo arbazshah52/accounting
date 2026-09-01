@@ -44,6 +44,14 @@ describe('BAS_REFERENCE data integrity', () => {
     expect(withoutDesc).toEqual([])
   })
 
+  it('no account name or description has a concatenated group header', () => {
+    const headerSuffix = /\s\d{2,}\s+[A-ZÅÄÖ]{2,}/
+    const corrupted = BAS_REFERENCE.filter(
+      (a) => headerSuffix.test(a.account_name) || headerSuffix.test(a.description ?? ''),
+    )
+    expect(corrupted).toEqual([])
+  })
+
   it('every account has a valid account_type', () => {
     const validTypes = ['asset', 'liability', 'equity', 'revenue', 'expense', 'untaxed_reserves']
     for (const account of BAS_REFERENCE) {
@@ -65,7 +73,7 @@ describe('BAS_REFERENCE data integrity', () => {
 })
 
 describe('Non-standard accounts removed', () => {
-  const nonStandard = ['1249', '1259', '1400', '1580', '3109', '4100', '4990', '7834', '7835', '7910', '8710']
+  const nonStandard = ['1400', '1580', '3109', '4100', '4990', '7834', '7835', '7910', '8710']
 
   for (const num of nonStandard) {
     it(`${num} is not in the catalog`, () => {
@@ -157,11 +165,13 @@ describe('Contra accounts have opposite normal_balance', () => {
 describe('K2-excluded accounts', () => {
   const k2Excluded = [
     '1010', '1011', '1012', '1018', '1019',
+    '1081',
     '1370', '1518',
-    '2092', '2096', '2240', '2448',
+    '2089', '2092', '2096', '2240', '2448',
     '3940', '7940',
     '8290', '8291', '8295',
     '8320', '8321', '8325',
+    '8417',
     '8450', '8451', '8455',
     '8480', '8940',
   ]
@@ -183,9 +193,9 @@ describe('K2-excluded accounts', () => {
     }
   })
 
-  it('total K2-excluded count matches expected (24)', () => {
+  it('total K2-excluded count matches expected (27)', () => {
     const k2Count = BAS_REFERENCE.filter((a) => a.k2_excluded).length
-    expect(k2Count).toBe(24)
+    expect(k2Count).toBe(27)
   })
 })
 

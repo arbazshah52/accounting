@@ -16,6 +16,7 @@ import {
   Upload, FileJson, FileSpreadsheet, Download, AlertCircle, Check,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 
 // ── Types ─────────────────────────────────────────────────────
 
@@ -192,7 +193,7 @@ export default function MockDataImportDialog<T>({
       await onImport(report, { source: 'csv', fileName, rowCount: mappedRows.length })
       handleOpenChange(false)
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Import misslyckades')
+      setError(e instanceof Error ? getUserErrorMessage(e) : 'Import misslyckades')
       setStep('map-csv')
     }
   }, [csvRows, csvHeaders, mappings, parseCsvRows, onImport, fileName, handleOpenChange])
@@ -206,7 +207,7 @@ export default function MockDataImportDialog<T>({
       await onImport(jsonReport, { source: 'json', fileName, rowCount: 0 })
       handleOpenChange(false)
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Import misslyckades')
+      setError(e instanceof Error ? getUserErrorMessage(e) : 'Import misslyckades')
       setStep('preview-json')
     }
   }, [jsonReport, onImport, fileName, handleOpenChange])
@@ -229,7 +230,7 @@ export default function MockDataImportDialog<T>({
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="max-w-2xl max-h-[85vh] overflow-y-auto">
+      <DialogContent className="sm:max-w-2xl max-h-[95dvh] sm:max-h-[85vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>
             {step === 'upload' && 'Importera testdata'}
@@ -241,7 +242,7 @@ export default function MockDataImportDialog<T>({
 
         {/* ── Error ─────────────────────────────────────── */}
         {error && (
-          <div className="flex items-start gap-2 p-3 rounded-md bg-destructive/5 text-destructive text-sm">
+          <div className="flex items-start gap-2 p-3 rounded-lg bg-destructive/5 text-destructive text-sm">
             <AlertCircle className="h-4 w-4 mt-0.5 shrink-0" />
             <span>{error}</span>
           </div>
@@ -303,7 +304,7 @@ export default function MockDataImportDialog<T>({
           <div className="space-y-4">
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <FileSpreadsheet className="h-4 w-4" />
-              <span>{fileName} — {csvRows.length} rader</span>
+              <span>{fileName}: {csvRows.length} rader</span>
             </div>
 
             <div className="space-y-3">
@@ -323,7 +324,7 @@ export default function MockDataImportDialog<T>({
                       <SelectValue placeholder="Välj kolumn..." />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="___none___">— Välj kolumn —</SelectItem>
+                      <SelectItem value="___none___">- Välj kolumn -</SelectItem>
                       {csvHeaders.map(h => (
                         <SelectItem key={h} value={h}>{h}</SelectItem>
                       ))}
@@ -340,7 +341,8 @@ export default function MockDataImportDialog<T>({
                   <TableHeader>
                     <TableRow>
                       {csvHeaders.map(h => (
-                        <TableHead key={h} className="text-xs whitespace-nowrap">{h}</TableHead>
+                        /* data-ph-mask: CSV headers are user data */
+                        <TableHead key={h} data-ph-mask="" className="text-xs whitespace-nowrap">{h}</TableHead>
                       ))}
                     </TableRow>
                   </TableHeader>
@@ -377,9 +379,9 @@ export default function MockDataImportDialog<T>({
               <span>{fileName}</span>
             </div>
 
-            <div className="flex items-center gap-2 p-3 rounded-md bg-green-50 dark:bg-green-950/30 text-green-700 dark:text-green-400 text-sm">
+            <div className="flex items-center gap-2 p-3 rounded-lg bg-success/10 text-success text-sm">
               <Check className="h-4 w-4 shrink-0" />
-              <span>Giltig JSON — {jsonSummary}</span>
+              <span>Giltig JSON: {jsonSummary}</span>
             </div>
 
             <DialogFooter>

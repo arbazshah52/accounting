@@ -17,7 +17,8 @@
  */
 
 import type { BankFileFormat, BankFileParseResult, ParsedBankTransaction, BankFileParseIssue } from '../types'
-import { prepareContent } from '../encoding'
+import { prepareContent } from '../../shared/encoding'
+import { normalizeDate } from '../date-utils'
 import { parseCSVLine } from './nordea'
 
 /**
@@ -66,7 +67,7 @@ export const swedbankFormat: BankFileFormat = {
     const issues: BankFileParseIssue[] = []
     let skippedRows = 0
 
-    // Find the header row — may be line 0 or line 1 (if line 0 is metadata)
+    // Find the header row: may be line 0 or line 1 (if line 0 is metadata)
     let headerLineIdx = -1
     for (let i = 0; i < Math.min(lines.length, 3); i++) {
       if (isSwedbankHeader(lines[i])) {
@@ -97,7 +98,7 @@ export const swedbankFormat: BankFileFormat = {
       h.trim().toLowerCase().replace(/"/g, '')
     )
 
-    // Find column indices — support both abbreviated and full header names
+    // Find column indices: support both abbreviated and full header names
     const dateIdx = headers.findIndex((h) =>
       matchesHeader(h, ['bokfdag', 'bokföringsdatum', 'datum'])
     )
@@ -137,6 +138,10 @@ export const swedbankFormat: BankFileFormat = {
       const balanceStr = balanceIdx >= 0 ? fields[balanceIdx] : undefined
 
       if (!date || !amountStr) {
+        const missing = []
+        if (!date) missing.push('datum')
+        if (!amountStr) missing.push('belopp')
+        issues.push({ row: i + 1, message: `Saknar ${missing.join(' och ')}`, severity: 'warning' })
         skippedRows++
         continue
       }
@@ -149,7 +154,8 @@ export const swedbankFormat: BankFileFormat = {
         continue
       }
 
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      const normalizedDate = normalizeDate(date)
+      if (!normalizedDate) {
         issues.push({ row: i + 1, message: `Invalid date: ${date}`, severity: 'warning' })
         skippedRows++
         continue
@@ -159,11 +165,11 @@ export const swedbankFormat: BankFileFormat = {
 
       // Build description: use reference (counterparty) as primary, text as secondary
       const description = reference && textDesc
-        ? `${reference} — ${textDesc}`
+        ? `${reference}: ${textDesc}`
         : reference || textDesc || 'Unknown'
 
       transactions.push({
-        date,
+        date: normalizedDate,
         description,
         amount,
         currency: 'SEK',

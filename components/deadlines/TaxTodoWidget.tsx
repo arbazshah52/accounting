@@ -2,13 +2,14 @@
 
 import { useState } from 'react'
 import Link from 'next/link'
+import { useTranslations } from 'next-intl'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { useToast } from '@/components/ui/use-toast'
 import { Deadline, DeadlineStatus, TAX_DEADLINE_TYPE_LABELS, DEADLINE_STATUS_LABELS } from '@/types'
 import { getReportUrl } from '@/lib/tax/deadline-config'
-import { STATUS_COLORS } from '@/lib/calendar/utils'
+import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 
 // Use the labels from types
 const STATUS_LABELS = DEADLINE_STATUS_LABELS
@@ -30,6 +31,7 @@ interface TaxTodoWidgetProps {
 
 export function TaxTodoWidget({ deadlines, onStatusChange }: TaxTodoWidgetProps) {
   const { toast } = useToast()
+  const t = useTranslations('tax_todo')
   const [updatingId, setUpdatingId] = useState<string | null>(null)
 
   // Filter to only tax deadlines needing attention
@@ -63,10 +65,10 @@ export function TaxTodoWidget({ deadlines, onStatusChange }: TaxTodoWidgetProps)
       (date.getTime() - today.getTime()) / (1000 * 60 * 60 * 24)
     )
 
-    if (diffDays === 0) return 'Idag'
-    if (diffDays === 1) return 'Imorgon'
-    if (diffDays < 0) return `${Math.abs(diffDays)} dagar sedan`
-    if (diffDays <= 7) return `Om ${diffDays} dagar`
+    if (diffDays === 0) return t('today')
+    if (diffDays === 1) return t('tomorrow')
+    if (diffDays < 0) return t('days_ago', { count: Math.abs(diffDays) })
+    if (diffDays <= 7) return t('in_days', { count: diffDays })
 
     return date.toLocaleDateString('sv-SE', { day: 'numeric', month: 'short' })
   }
@@ -82,20 +84,28 @@ export function TaxTodoWidget({ deadlines, onStatusChange }: TaxTodoWidgetProps)
       })
 
       if (!response.ok) {
-        const data = await response.json()
-        throw new Error(data.error || 'Failed to update status')
+        // Map the parsed body plus the status, never `new Error(data.error)`:
+        // the route answers thrown errors with the canonical envelope
+        // `{ error: { code, message } }`, and the Error constructor would
+        // stringify that object to "[object Object]", discarding the route's
+        // own Swedish reason.
+        const body = await response.json().catch(() => null)
+        toast({
+          title: getUserErrorMessage(body, { statusCode: response.status }),
+          variant: 'destructive',
+        })
+        return
       }
 
       toast({
-        title: 'Status uppdaterad',
-        description: `Markerad som ${STATUS_LABELS[newStatus].toLowerCase()}`,
+        title: t('toast_status_updated'),
+        description: t('toast_status_updated_description', { status: STATUS_LABELS[newStatus].toLowerCase() }),
       })
 
       onStatusChange?.(deadlineId, newStatus)
     } catch (error) {
       toast({
-        title: 'Fel',
-        description: error instanceof Error ? error.message : 'Kunde inte uppdatera status',
+        title: error instanceof Error ? getUserErrorMessage(error) : t('toast_status_update_failed'),
         variant: 'destructive',
       })
     } finally {
@@ -112,19 +122,19 @@ export function TaxTodoWidget({ deadlines, onStatusChange }: TaxTodoWidgetProps)
   }
 
   return (
-    <Card className="border-warning/30 bg-warning/5">
+    <Card>
       <CardHeader className="pb-2">
         <div className="flex items-center justify-between">
           <CardTitle className="text-lg flex items-center gap-2">
-            <FileText className="h-5 w-5 text-warning-foreground" />
-            Att göra - Skatt
+            <FileText className="h-5 w-5 text-attn" />
+            {t('title')}
           </CardTitle>
           <div className="flex gap-2">
             {overdueCount > 0 && (
-              <Badge variant="destructive">{overdueCount} försenad</Badge>
+              <Badge variant="destructive">{t('overdue_badge', { count: overdueCount })}</Badge>
             )}
             {actionNeededCount > 0 && (
-              <Badge variant="warning">{actionNeededCount} snart</Badge>
+              <Badge variant="warning">{t('action_needed_badge', { count: actionNeededCount })}</Badge>
             )}
           </div>
         </div>
@@ -134,25 +144,18 @@ export function TaxTodoWidget({ deadlines, onStatusChange }: TaxTodoWidgetProps)
           const isUpdating = updatingId === deadline.id
           const reportLink = getReportLink(deadline)
           const isOverdue = deadline.status === 'overdue'
-          const isActionNeeded = deadline.status === 'action_needed'
 
           return (
             <div
               key={deadline.id}
-              className={`p-3 rounded-lg border ${
-                isOverdue
-                  ? 'border-destructive/50 bg-destructive/5'
-                  : isActionNeeded
-                  ? 'border-warning/40 bg-warning/10'
-                  : 'border-border bg-background'
-              }`}
+              className={`p-3 rounded-lg ${isOverdue ? 'bg-destructive/5' : ''}`}
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="flex items-start gap-2 min-w-0 flex-1">
                   {isOverdue ? (
                     <AlertTriangle className="h-4 w-4 text-destructive flex-shrink-0 mt-0.5" />
                   ) : (
-                    <Clock className="h-4 w-4 text-warning-foreground flex-shrink-0 mt-0.5" />
+                    <Clock className="h-4 w-4 text-attn flex-shrink-0 mt-0.5" />
                   )}
                   <div className="min-w-0 flex-1">
                     <p className="text-sm font-medium">{deadline.title}</p>
@@ -165,9 +168,9 @@ export function TaxTodoWidget({ deadlines, onStatusChange }: TaxTodoWidgetProps)
                         {formatDate(deadline.due_date)}
                       </span>
                       {deadline.tax_deadline_type && (
-                        <Badge variant="outline" className="text-xs px-1.5 py-0 h-5">
-                          {TAX_DEADLINE_TYPE_LABELS[deadline.tax_deadline_type]}
-                        </Badge>
+                        <span className="text-xs text-muted-foreground">
+                          · {TAX_DEADLINE_TYPE_LABELS[deadline.tax_deadline_type]}
+                        </span>
                       )}
                     </div>
                   </div>
@@ -177,8 +180,8 @@ export function TaxTodoWidget({ deadlines, onStatusChange }: TaxTodoWidgetProps)
                   {/* Link to report if available */}
                   {reportLink && (
                     <Link href={reportLink}>
-                      <Button variant="ghost" size="sm" className="h-7 px-2">
-                        <ExternalLink className="h-3 w-3" />
+                      <Button variant="ghost" size="sm" className="h-9 px-2.5">
+                        <ExternalLink className="h-3.5 w-3.5" />
                       </Button>
                     </Link>
                   )}
@@ -188,14 +191,14 @@ export function TaxTodoWidget({ deadlines, onStatusChange }: TaxTodoWidgetProps)
                     <Button
                       variant="outline"
                       size="sm"
-                      className="h-7 px-2 text-xs"
+                      className="h-9 px-3 text-xs"
                       disabled={isUpdating}
                       onClick={() => handleStatusChange(deadline.id, 'in_progress')}
                     >
                       {isUpdating ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
-                        'Påbörja'
+                        t('start')
                       )}
                     </Button>
                   )}
@@ -205,16 +208,16 @@ export function TaxTodoWidget({ deadlines, onStatusChange }: TaxTodoWidgetProps)
                     <Button
                       variant="default"
                       size="sm"
-                      className="h-7 px-2 text-xs gap-1"
+                      className="h-9 px-3 text-xs gap-1"
                       disabled={isUpdating}
                       onClick={() => handleStatusChange(deadline.id, 'submitted')}
                     >
                       {isUpdating ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
                         <>
-                          <Send className="h-3 w-3" />
-                          Inskickad
+                          <Send className="h-3.5 w-3.5" />
+                          {t('submitted')}
                         </>
                       )}
                     </Button>
@@ -227,13 +230,13 @@ export function TaxTodoWidget({ deadlines, onStatusChange }: TaxTodoWidgetProps)
 
         {sortedDeadlines.length > 5 && (
           <p className="text-xs text-muted-foreground text-center">
-            +{sortedDeadlines.length - 5} fler uppgifter
+            {t('more_tasks', { count: sortedDeadlines.length - 5 })}
           </p>
         )}
 
         <Link href="/deadlines" className="block">
           <Button variant="ghost" className="w-full justify-between">
-            Visa alla deadlines
+            {t('view_all')}
             <ChevronRight className="h-4 w-4" />
           </Button>
         </Link>

@@ -116,7 +116,7 @@ export default function CsvImportWizard({
     <Card className={className}>
       <CardHeader>
         <CardTitle className="text-base flex items-center gap-2">
-          {step === 1 && <><Upload className="h-4 w-4" /> Steg 1: Valj fil</>}
+          {step === 1 && <><Upload className="h-4 w-4" /> Steg 1: Välj fil</>}
           {step === 2 && <><FileText className="h-4 w-4" /> Steg 2: Kolumnmappning</>}
           {step === 3 && <><Check className="h-4 w-4" /> Import klar</>}
         </CardTitle>
@@ -127,11 +127,11 @@ export default function CsvImportWizard({
             <div className="border-2 border-dashed rounded-lg p-8 text-center">
               <Upload className="h-8 w-8 mx-auto mb-2 text-muted-foreground" />
               <p className="text-sm text-muted-foreground mb-3">
-                Valj en CSV-fil att importera
+                Välj en CSV-fil att importera
               </p>
               <Label htmlFor="csv-upload" className="cursor-pointer">
                 <Button variant="outline" size="sm" asChild>
-                  <span>Valj fil</span>
+                  <span>Välj fil</span>
                 </Button>
               </Label>
               <input
@@ -161,7 +161,7 @@ export default function CsvImportWizard({
                     onValueChange={(val) => setMappings(prev => ({ ...prev, [field.key]: val }))}
                   >
                     <SelectTrigger className="w-full">
-                      <SelectValue placeholder="Valj kolumn..." />
+                      <SelectValue placeholder="Välj kolumn..." />
                     </SelectTrigger>
                     <SelectContent>
                       {headers.map(h => (
@@ -179,7 +179,8 @@ export default function CsvImportWizard({
                   <TableHeader>
                     <TableRow>
                       {headers.map(h => (
-                        <TableHead key={h} className="text-xs whitespace-nowrap">{h}</TableHead>
+                        /* data-ph-mask: CSV headers are user data */
+                        <TableHead key={h} data-ph-mask="" className="text-xs whitespace-nowrap">{h}</TableHead>
                       ))}
                     </TableRow>
                   </TableHeader>
@@ -213,12 +214,12 @@ export default function CsvImportWizard({
 
         {step === 3 && (
           <div className="text-center py-4">
-            <div className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-green-100 mb-3">
-              <Check className="h-6 w-6 text-green-600" />
+            <div className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-success/10 mb-3">
+              <Check className="h-6 w-6 text-success" />
             </div>
             <p className="font-medium">{importCount} rader importerades</p>
             <p className="text-sm text-muted-foreground mt-1">
-              Fran {fileName}
+              Från {fileName}
             </p>
             <Button variant="outline" size="sm" onClick={reset} className="mt-4">
               Importera fler

@@ -92,7 +92,7 @@ export function CalendarWeekView({
                 <div
                   key={invoice.id}
                   className={cn(
-                    'text-xs p-1 mb-1 rounded truncate',
+                    'text-xs p-1 mb-1 rounded-sm truncate',
                     isInvoiceOverdue(invoice)
                       ? 'bg-destructive/20 text-destructive'
                       : 'bg-primary/20 text-primary'
@@ -111,7 +111,7 @@ export function CalendarWeekView({
                 <div
                   key={deadline.id}
                   className={cn(
-                    'text-xs p-1 mb-1 rounded truncate',
+                    'text-xs p-1 mb-1 rounded-sm truncate',
                     isDeadlineOverdue(deadline)
                       ? 'bg-destructive/20 text-destructive'
                       : 'bg-warning/20 text-warning-foreground'
@@ -131,7 +131,7 @@ export function CalendarWeekView({
 
       {/* Time grid */}
       <div className="max-h-[500px] overflow-y-auto">
-        {timeSlots.map((time, timeIndex) => (
+        {timeSlots.map((time, _timeIndex) => (
           <div key={time} className="grid grid-cols-[60px_repeat(7,1fr)] border-b last:border-b-0">
             <div className="p-2 border-r text-xs text-muted-foreground text-right pr-2">
               {time}

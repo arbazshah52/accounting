@@ -7,7 +7,13 @@ import type {
   VatTreatment,
   RiskLevel,
 } from '@/types'
-import { getVatRate, generateReverseChargeLines, generateInputVatLine } from './vat-entries'
+import {
+  getVatRate,
+  generateReverseChargeLines,
+  generateReverseChargeBasisLines,
+  generateInputVatLine,
+} from './vat-entries'
+import { resolveSekAmount } from './currency-utils'
 
 // ============================================================
 // Types
@@ -57,6 +63,15 @@ export interface BookingTemplate {
   default_private: boolean
   fallback_category: TransactionCategory
   description_sv: string
+  common: boolean
+  requires_vat_registration_data?: boolean
+  /**
+   * Supplier-type hint for reverse-charge bookings. Determines which 44xx/45xx
+   * basbelopp account is emitted alongside the 2645/2614 fiktiv-moms pair so
+   * Skatteverket's momsdeklaration rutor 20-24 line up with rutor 30-32
+   * (felkod FK004 if absent). Default 'eu_business' when unset.
+   */
+  reverse_charge_supplier_type?: 'eu_business' | 'non_eu_business' | 'swedish_business'
 }
 
 export interface TemplateGroupInfo {
@@ -96,7 +111,7 @@ const GROUP_LABELS: Record<TemplateGroup, { sv: string; en: string }> = {
 }
 
 // ============================================================
-// Template Data (48 templates)
+// Template Data
 // ============================================================
 
 export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
@@ -123,6 +138,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_office',
     description_sv: 'Månadshyra för kontors- eller affärslokal',
+    common: true,
   },
   {
     id: 'premises_rent_vat',
@@ -146,6 +162,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_office',
     description_sv: 'Lokalhyra med moms (frivilligt momsregistrerad hyresvärd)',
+    common: false,
   },
   {
     id: 'premises_electricity',
@@ -168,6 +185,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_office',
     description_sv: 'El, uppvärmning och vatten för kontors- eller affärslokal',
+    common: true,
   },
 
   // --- VEHICLE (4) ---
@@ -193,6 +211,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_travel',
     description_sv: 'Drivmedel (bensin/diesel) eller laddning (elbil) för tjänstefordon',
+    common: true,
   },
   {
     id: 'vehicle_leasing',
@@ -217,6 +236,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_travel',
     description_sv: 'Leasingavgift för tjänstefordon',
+    common: false,
   },
   {
     id: 'vehicle_repairs',
@@ -239,6 +259,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_travel',
     description_sv: 'Reparation, service och underhåll av fordon',
+    common: false,
   },
   {
     id: 'vehicle_parking',
@@ -247,7 +268,9 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     group: 'vehicle',
     direction: 'expense',
     entity_applicability: 'all',
-    debit_account: '5614',
+    debit_account: '5619',  // 5614 does not exist in BAS 2026 (the 561x run skips it), so every
+    // booking through this template failed with AccountsNotInChartError.
+    // 5619 is the sibling 'Övriga kostnader för personbilar och mc'.
     credit_account: '1930',
     vat_treatment: 'standard_25',
     vat_rate: 0.25,
@@ -261,6 +284,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_travel',
     description_sv: 'Parkeringsavgift och trängselskatt vid tjänsteärende',
+    common: false,
   },
 
   // --- IT & SOFTWARE (3) ---
@@ -285,6 +309,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_software',
     description_sv: 'Programvarulicens eller SaaS-prenumeration (svensk leverantör med moms)',
+    common: false,
   },
   {
     id: 'it_saas_eu',
@@ -308,6 +333,8 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_software',
     description_sv: 'Programvara från utländsk leverantör med omvänd skattskyldighet',
+    common: true,
+    requires_vat_registration_data: true,
   },
   {
     id: 'it_cloud_hosting',
@@ -316,7 +343,8 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     group: 'it_software',
     direction: 'expense',
     entity_applicability: 'all',
-    debit_account: '5421',
+    debit_account: '5420',  // 5421 does not exist in BAS 2026. 5420 Programvaror is what the two
+    // sibling SaaS templates already use.
     credit_account: '1930',
     vat_treatment: 'reverse_charge',
     vat_rate: 0,
@@ -331,6 +359,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_software',
     description_sv: 'Molnbaserade tjänster, webbhotell, serverhosting och domännamn',
+    common: true,
   },
 
   // --- OFFICE SUPPLIES (2) ---
@@ -355,6 +384,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_office',
     description_sv: 'Kontorsmaterial, trycksaker och förbrukningsvaror',
+    common: true,
   },
   {
     id: 'office_postage',
@@ -378,13 +408,14 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_office',
     description_sv: 'Porto och fraktkostnader',
+    common: true,
   },
 
-  // --- MARKETING (2) ---
+  // --- MARKETING (3) ---
   {
-    id: 'marketing_online_ads',
-    name_sv: 'Annonsering & Marknadsföring',
-    name_en: 'Advertising & Marketing',
+    id: 'marketing_online_ads_eu',
+    name_sv: 'Annonsering EU (omvänd moms)',
+    name_en: 'Online ads EU (reverse charge)',
     group: 'marketing',
     direction: 'expense',
     entity_applicability: 'all',
@@ -402,7 +433,33 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     auto_match_confidence: 0.90,
     default_private: false,
     fallback_category: 'expense_marketing',
-    description_sv: 'Digital annonsering och marknadsföring',
+    description_sv: 'Digital annonsering från EU-leverantör (Google/Meta från Irland)',
+    common: true,
+    requires_vat_registration_data: true,
+  },
+  {
+    id: 'marketing_online_ads_domestic',
+    name_sv: 'Annonsering (svensk moms)',
+    name_en: 'Online ads (domestic VAT)',
+    group: 'marketing',
+    direction: 'expense',
+    entity_applicability: 'all',
+    debit_account: '5910',
+    credit_account: '1930',
+    vat_treatment: 'standard_25',
+    vat_rate: 0.25,
+    deductibility: 'full',
+    special_rules_sv: 'Svensk leverantör med momsregistrering',
+    mcc_codes: [7311],
+    keywords: ['annons', 'reklam', 'advertising', 'kampanj', 'blocket', 'eniro'],
+    risk_level: 'NONE',
+    requires_review: false,
+    impact_score: 7,
+    auto_match_confidence: 0.80,
+    default_private: false,
+    fallback_category: 'expense_marketing',
+    description_sv: 'Digital annonsering från svensk leverantör med 25% moms',
+    common: false,
   },
   {
     id: 'marketing_design',
@@ -425,6 +482,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_marketing',
     description_sv: 'Grafisk design, reklam, foto/video och marknadsföringsverktyg',
+    common: false,
   },
 
   // --- TRAVEL (3) ---
@@ -450,6 +508,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_travel',
     description_sv: 'Resor i tjänsten: flyg, tåg, taxi, hyrbil (6% moms)',
+    common: true,
   },
   {
     id: 'travel_international',
@@ -473,6 +532,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_travel',
     description_sv: 'Utrikesresor i tjänsten (momsfritt)',
+    common: false,
   },
   {
     id: 'travel_hotel',
@@ -481,7 +541,9 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     group: 'travel',
     direction: 'expense',
     entity_applicability: 'all',
-    debit_account: '5820',
+    debit_account: '5830',  // 5820 is Hyrbilskostnader (rental car). This template is Hotell, so it
+    // posted hotel nights into car hire: it balanced and was silently wrong.
+    // 5830 is 'Kost och logi'.
     credit_account: '1930',
     vat_treatment: 'reduced_12',
     vat_rate: 0.12,
@@ -496,9 +558,10 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_travel',
     description_sv: 'Hotellövernattning i tjänsten (12% moms)',
+    common: true,
   },
 
-  // --- REPRESENTATION (2) ---
+  // --- REPRESENTATION (3) ---
   {
     id: 'representation_external',
     name_sv: 'Extern representation',
@@ -511,7 +574,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     vat_treatment: 'reduced_12',
     vat_rate: 0.12,
     deductibility: 'conditional',
-    deductibility_note_sv: 'Max 300 kr/person exkl moms (IL 16 kap 2§)',
+    deductibility_note_sv: 'Avdragsgill moms max 46 kr/person. Representationskostnad max 300 kr/person exkl moms (IL 16 kap 2§)',
     special_rules_sv: 'Dokumentera: syfte, deltagare, företag. Momsavdrag max 300 kr/person.',
     mcc_codes: [5812, 5813, 5814],
     keywords: ['representation', 'lunch', 'middag', 'restaurang', 'restaurant', 'kund', 'kundmöte', 'gåva', 'present', 'representationsgåva'],
@@ -522,6 +585,32 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_other',
     description_sv: 'Representation med kund/affärspartner (dokumentera noggrant)',
+    common: true,
+  },
+  {
+    id: 'representation_internal',
+    name_sv: 'Intern representation',
+    name_en: 'Internal representation',
+    group: 'representation',
+    direction: 'expense',
+    entity_applicability: 'all',
+    debit_account: '7622',
+    credit_account: '1930',
+    vat_treatment: null,
+    vat_rate: 0,
+    deductibility: 'conditional',
+    deductibility_note_sv: 'Max 60 kr/person',
+    special_rules_sv: 'Personalfest, intern lunch etc. Momsfritt. Max 60 kr/person för avdragsrätt.',
+    mcc_codes: [5812, 5813, 5814],
+    keywords: ['personalfest', 'intern representation', 'teamlunch', 'personallunch', 'fika', 'julfest', 'after work', 'intern lunch'],
+    risk_level: 'LOW',
+    requires_review: false,
+    impact_score: 5,
+    auto_match_confidence: 0.70,
+    default_private: false,
+    fallback_category: 'expense_representation',
+    description_sv: 'Intern representation (personalfest, teamlunch)',
+    common: true,
   },
   {
     id: 'representation_conference',
@@ -544,6 +633,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_education',
     description_sv: 'Avgifter för konferenser och mässor',
+    common: false,
   },
 
   // --- INSURANCE (3) ---
@@ -569,6 +659,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_other',
     description_sv: 'Företags-, ansvars- och fordonsförsäkring (momsfritt)',
+    common: true,
   },
   {
     id: 'insurance_pension_ef',
@@ -593,6 +684,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_other',
     description_sv: 'Pensionssparande för enskild firma (granska avdragsregel)',
+    common: false,
   },
   {
     id: 'insurance_pension_ab',
@@ -616,6 +708,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_other',
     description_sv: 'Tjänstepension för anställda i aktiebolag',
+    common: false,
   },
 
   // --- PROFESSIONAL SERVICES (2) ---
@@ -640,6 +733,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_professional_services',
     description_sv: 'Redovisning, bokföring, revision och juridiska tjänster',
+    common: true,
   },
   {
     id: 'prof_consulting',
@@ -662,6 +756,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_professional_services',
     description_sv: 'Konsultarvoden och rådgivningstjänster',
+    common: true,
   },
 
   // --- BANK & FINANCE (5) ---
@@ -687,6 +782,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_bank_fees',
     description_sv: 'Bankavgifter, kontoavgifter och kortavgifter',
+    common: true,
   },
   {
     id: 'bank_interest_income',
@@ -709,6 +805,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'income_other',
     description_sv: 'Ränteintäkter på bankkonto eller placeringar',
+    common: false,
   },
   {
     id: 'bank_interest_expense',
@@ -731,6 +828,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_other',
     description_sv: 'Räntekostnad på lån eller kredit',
+    common: false,
   },
   {
     id: 'bank_currency_loss',
@@ -753,6 +851,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_currency_exchange',
     description_sv: 'Valutakursförluster vid betalning i utländsk valuta',
+    common: false,
   },
   {
     id: 'bank_currency_gain',
@@ -775,6 +874,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'income_other',
     description_sv: 'Valutakursvinster vid betalning i utländsk valuta',
+    common: false,
   },
 
   // --- TELECOM (2) ---
@@ -800,6 +900,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_other',
     description_sv: 'Telefon och mobilabonnemang (granska yrkesmässig andel)',
+    common: true,
   },
   {
     id: 'telecom_internet',
@@ -822,6 +923,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_other',
     description_sv: 'Internetanslutning för kontor',
+    common: false,
   },
 
   // --- EDUCATION (2) ---
@@ -848,6 +950,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_education',
     description_sv: 'Yrkesrelaterade kurser och utbildningar',
+    common: false,
   },
   {
     id: 'education_membership',
@@ -871,9 +974,10 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_education',
     description_sv: 'Medlemsavgift i branschorganisation eller yrkesförening',
+    common: false,
   },
 
-  // --- PERSONNEL (3) ---
+  // --- PERSONNEL (10) ---
   {
     id: 'personnel_salary',
     name_sv: 'Lön (netto)',
@@ -886,6 +990,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     vat_treatment: null,
     vat_rate: 0,
     deductibility: 'full',
+    special_rules_sv: 'OBS: Denna mall bokför nettolön. Personalskatt (2710) och arbetsgivaravgifter (2731) måste bokföras separat.',
     mcc_codes: [],
     keywords: ['lön', 'salary', 'nettolön', 'löneutbetalning'],
     risk_level: 'NONE',
@@ -895,6 +1000,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_other',
     description_sv: 'Nettolön till anställd',
+    common: true,
   },
   {
     id: 'personnel_employer_tax',
@@ -903,11 +1009,12 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     group: 'personnel',
     direction: 'expense',
     entity_applicability: 'aktiebolag',
-    debit_account: '7510',
+    debit_account: '2731',
     credit_account: '1930',
     vat_treatment: null,
     vat_rate: 0,
     deductibility: 'full',
+    special_rules_sv: 'Betalning av arbetsgivaravgift-skuld. Kostnad (D: 7510 / K: 2731) bokförs vid lönekörning.',
     mcc_codes: [],
     keywords: ['arbetsgivaravgift', 'sociala avgifter', 'employer tax', 'skattekonto'],
     risk_level: 'NONE',
@@ -916,7 +1023,8 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     auto_match_confidence: 0.75,
     default_private: false,
     fallback_category: 'expense_other',
-    description_sv: 'Arbetsgivaravgifter (31.42%)',
+    description_sv: 'Betalning av arbetsgivaravgifter',
+    common: true,
   },
   {
     id: 'personnel_preliminary_tax',
@@ -939,6 +1047,178 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_other',
     description_sv: 'Preliminärskatt till Skatteverket',
+    common: false,
+  },
+  {
+    id: 'personnel_mileage_taxfree',
+    name_sv: 'Skattefri bilersättning (mil)',
+    name_en: 'Tax-free mileage reimbursement',
+    group: 'personnel',
+    direction: 'expense',
+    entity_applicability: 'all',
+    debit_account: '7331',
+    credit_account: '1930',
+    vat_treatment: null,
+    vat_rate: 0,
+    deductibility: 'full',
+    special_rules_sv: 'Ersättning till anställd för bil- och körersättning, skattefri inom Skatteverkets gränsbelopp (för 2026: kontrollera aktuell mil-ersättning). Underlag: körjournal. Ingen ingående moms.',
+    mcc_codes: [],
+    keywords: ['milersättning', 'mil ersättning', 'milerstättning', 'körersättning', 'kör ersättning', 'bilersättning', 'reseersättning', 'kilometerersättning'],
+    risk_level: 'LOW',
+    requires_review: true,
+    impact_score: 5,
+    auto_match_confidence: 0.95,
+    default_private: false,
+    fallback_category: 'expense_other',
+    description_sv: 'Skattefri milersättning till anställd (kräver körjournal)',
+    common: true,
+  },
+  {
+    id: 'personnel_mileage_taxable',
+    name_sv: 'Skattepliktig bilersättning (mil)',
+    name_en: 'Taxable mileage reimbursement',
+    group: 'personnel',
+    direction: 'expense',
+    entity_applicability: 'all',
+    debit_account: '7332',
+    credit_account: '1930',
+    vat_treatment: null,
+    vat_rate: 0,
+    deductibility: 'full',
+    special_rules_sv: 'Den del av bilersättningen som överstiger Skatteverkets skattefria gränsbelopp. Skattepliktig för mottagaren och ska tas upp på AGI. Ingen ingående moms.',
+    mcc_codes: [],
+    keywords: ['skattepliktig milersättning', 'skattepliktig bilersättning', 'överskjutande bilersättning'],
+    risk_level: 'MEDIUM',
+    requires_review: true,
+    impact_score: 5,
+    auto_match_confidence: 0.90,
+    default_private: false,
+    fallback_category: 'expense_other',
+    description_sv: 'Skattepliktig del av bilersättning (AGI-pliktig)',
+    common: false,
+  },
+  {
+    id: 'personnel_per_diem_sweden_taxfree',
+    name_sv: 'Skattefritt traktamente (Sverige)',
+    name_en: 'Tax-free per diem (Sweden)',
+    group: 'personnel',
+    direction: 'expense',
+    entity_applicability: 'all',
+    debit_account: '7321',
+    credit_account: '1930',
+    vat_treatment: null,
+    vat_rate: 0,
+    deductibility: 'full',
+    special_rules_sv: 'Skattefritt traktamente för tjänsteresa i Sverige inom Skatteverkets schablonbelopp. Kräver reseräkning + övernattning >50 km från tjänstestället. Ingen ingående moms.',
+    mcc_codes: [],
+    // Note: keywords are intentionally narrow. "utlandstraktamente" must route
+    // to the abroad template, not here: so we avoid the bare "traktament"
+    // substring (which would also fire on "utlandstraktamente").
+    keywords: ['traktamente', 'dagtraktamente', 'helt dygn', 'halvt dygn'],
+    risk_level: 'LOW',
+    requires_review: true,
+    impact_score: 5,
+    auto_match_confidence: 0.95,
+    default_private: false,
+    fallback_category: 'expense_travel',
+    description_sv: 'Skattefritt traktamente för tjänsteresa i Sverige (kräver reseräkning)',
+    common: true,
+  },
+  {
+    id: 'personnel_per_diem_sweden_taxable',
+    name_sv: 'Skattepliktigt traktamente (Sverige)',
+    name_en: 'Taxable per diem (Sweden)',
+    group: 'personnel',
+    direction: 'expense',
+    entity_applicability: 'all',
+    debit_account: '7322',
+    credit_account: '1930',
+    vat_treatment: null,
+    vat_rate: 0,
+    deductibility: 'full',
+    special_rules_sv: 'Den del av traktamentet som överstiger Skatteverkets skattefria schablon. Skattepliktigt för mottagaren och ska tas upp på AGI.',
+    mcc_codes: [],
+    keywords: ['skattepliktigt traktamente', 'överskjutande traktamente'],
+    risk_level: 'MEDIUM',
+    requires_review: true,
+    impact_score: 4,
+    auto_match_confidence: 0.90,
+    default_private: false,
+    fallback_category: 'expense_travel',
+    description_sv: 'Skattepliktig del av traktamente Sverige (AGI-pliktig)',
+    common: false,
+  },
+  {
+    id: 'personnel_per_diem_abroad_taxfree',
+    name_sv: 'Skattefritt traktamente (utlandet)',
+    name_en: 'Tax-free per diem (abroad)',
+    group: 'personnel',
+    direction: 'expense',
+    entity_applicability: 'all',
+    debit_account: '7323',
+    credit_account: '1930',
+    vat_treatment: null,
+    vat_rate: 0,
+    deductibility: 'full',
+    special_rules_sv: 'Skattefritt utlandstraktamente per land enligt Skatteverkets normalbelopp. Kräver reseräkning. Tremånadersregeln gäller efter 3 mån.',
+    mcc_codes: [],
+    keywords: ['utlandstraktamente', 'traktamente utland', 'utlandsresa', 'utlands', 'normalbelopp'],
+    risk_level: 'LOW',
+    requires_review: true,
+    impact_score: 4,
+    auto_match_confidence: 0.90,
+    default_private: false,
+    fallback_category: 'expense_travel',
+    description_sv: 'Skattefritt traktamente för tjänsteresa utomlands',
+    common: false,
+  },
+  {
+    id: 'personnel_per_diem_abroad_taxable',
+    name_sv: 'Skattepliktigt traktamente (utlandet)',
+    name_en: 'Taxable per diem (abroad)',
+    group: 'personnel',
+    direction: 'expense',
+    entity_applicability: 'all',
+    debit_account: '7324',
+    credit_account: '1930',
+    vat_treatment: null,
+    vat_rate: 0,
+    deductibility: 'full',
+    special_rules_sv: 'Del av utlandstraktamente som överstiger Skatteverkets normalbelopp. Skattepliktig och AGI-pliktig.',
+    mcc_codes: [],
+    keywords: ['skattepliktigt utlandstraktamente'],
+    risk_level: 'MEDIUM',
+    requires_review: true,
+    impact_score: 3,
+    auto_match_confidence: 0.90,
+    default_private: false,
+    fallback_category: 'expense_travel',
+    description_sv: 'Skattepliktig del av utlandstraktamente (AGI-pliktig)',
+    common: false,
+  },
+  {
+    id: 'personnel_congestion_charge_taxfree',
+    name_sv: 'Trängselskatt (skattefri ersättning)',
+    name_en: 'Congestion charge (tax-free reimbursement)',
+    group: 'personnel',
+    direction: 'expense',
+    entity_applicability: 'all',
+    debit_account: '7333',
+    credit_account: '1930',
+    vat_treatment: null,
+    vat_rate: 0,
+    deductibility: 'full',
+    special_rules_sv: 'Ersättning till anställd för trängselskatt vid tjänsteresa, skattefri enligt 11 kap 26 § IL.',
+    mcc_codes: [],
+    keywords: ['trängselskatt', 'trängselavgift', 'congestion'],
+    risk_level: 'LOW',
+    requires_review: false,
+    impact_score: 3,
+    auto_match_confidence: 0.85,
+    default_private: false,
+    fallback_category: 'expense_travel',
+    description_sv: 'Ersättning för trängselskatt vid tjänsteresa',
+    common: false,
   },
 
   // --- REVENUE (4) ---
@@ -963,6 +1243,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'income_services',
     description_sv: 'Intäkter från tjänste- eller varuförsäljning med 25% moms',
+    common: true,
   },
   {
     id: 'revenue_reduced_12',
@@ -985,6 +1266,36 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'income_products',
     description_sv: 'Intäkter från livsmedelsförsäljning eller logi med 12% moms',
+    common: true,
+  },
+  {
+    id: 'revenue_reduced_6',
+    name_sv: 'Försäljning 6% moms (böcker/kultur/transport)',
+    name_en: 'Revenue 6% VAT (books/culture/transport)',
+    group: 'revenue',
+    direction: 'income',
+    entity_applicability: 'all',
+    debit_account: '1930',
+    credit_account: '3003',
+    vat_treatment: 'reduced_6',
+    vat_rate: 0.06,
+    deductibility: 'full',
+    mcc_codes: [],
+    // Dance keywords: tillträde till danstillställningar dropped from 25% to
+    // 6% on 2026-07-01 (2025/26:SkU25, aligned with other cultural events).
+    // Admission sold and paid before that stays 25%; the descriptor reflects
+    // current law only. Deliberately admission-specific terms only: bare
+    // 'dans' or 'entré' would also match dance courses, artist fees and
+    // generic entrance charges, which are not all reduced-rate. (#1483)
+    keywords: ['bok', 'böcker', 'tidning', 'tidskrift', 'e-bok', 'persontransport', 'taxi', 'buss', 'tåg', 'kultur', 'konsert', 'teater', 'museum', 'bio', 'idrott', 'danstillställning', 'dansband', 'danskväll', 'books', 'culture', 'transport'],
+    risk_level: 'NONE',
+    requires_review: false,
+    impact_score: 5,
+    auto_match_confidence: 0.75,
+    default_private: false,
+    fallback_category: 'income_services',
+    description_sv: 'Intäkter med 6% moms (böcker, persontransport, kultur, idrott, danstillställningar fr.o.m. 2026-07-01)',
+    common: true,
   },
   {
     id: 'revenue_eu_services',
@@ -1008,6 +1319,8 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'income_services',
     description_sv: 'Tjänsteförsäljning till EU-företag (momsfritt, ruta 39)',
+    common: true,
+    requires_vat_registration_data: true,
   },
   {
     id: 'revenue_export',
@@ -1031,6 +1344,32 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'income_services',
     description_sv: 'Export av varor/tjänster utanför EU (momsfritt, ruta 40)',
+    common: true,
+  },
+  {
+    id: 'revenue_exempt_domestic',
+    name_sv: 'Momsfri försäljning (Sverige)',
+    name_en: 'VAT-exempt sales (domestic)',
+    group: 'revenue',
+    direction: 'income',
+    entity_applicability: 'all',
+    debit_account: '1930',
+    credit_account: '3100',
+    credit_account_ab: '3004',
+    vat_treatment: 'exempt',
+    vat_rate: 0,
+    deductibility: 'full',
+    special_rules_sv: 'Momsfri försäljning inom Sverige (t.ex. sjukvård, tandvård, utbildning, social omsorg, försäkring, finansiella tjänster) → rapportera i ruta 42',
+    mcc_codes: [],
+    keywords: ['momsfri', 'momsfritt', 'sjukvård', 'tandvård', 'utbildning', 'undervisning', 'social omsorg', 'kultur', 'försäkring', 'finansiella tjänster', 'exempt', 'healthcare', 'education'],
+    risk_level: 'LOW',
+    requires_review: false,
+    impact_score: 5,
+    auto_match_confidence: 0.70,
+    default_private: false,
+    fallback_category: 'income_services',
+    description_sv: 'Momsfri försäljning inom Sverige (sjukvård, utbildning m.m., ruta 42)',
+    common: true,
   },
 
   // --- FINANCIAL (2) ---
@@ -1055,6 +1394,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_other',
     description_sv: 'Amortering av banklån',
+    common: false,
   },
   {
     id: 'financial_tax_account',
@@ -1077,9 +1417,10 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_other',
     description_sv: 'Insättning på skattekonto hos Skatteverket',
+    common: true,
   },
 
-  // --- PRIVATE TRANSFERS (4) ---
+  // --- PRIVATE TRANSFERS (5) ---
   {
     id: 'private_withdrawal_ef',
     name_sv: 'Eget uttag (EF)',
@@ -1101,6 +1442,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: true,
     fallback_category: 'private',
     description_sv: 'Privat uttag från företagskonto (enskild firma)',
+    common: true,
   },
   {
     id: 'private_deposit_ef',
@@ -1123,28 +1465,53 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: true,
     fallback_category: 'private',
     description_sv: 'Egen insättning till företagskonto (enskild firma)',
+    common: true,
   },
   {
-    id: 'private_shareholder_loan',
-    name_sv: 'Skuld till aktieägare (AB)',
-    name_en: 'Shareholder loan (AB)',
+    id: 'shareholder_loan_received',
+    name_sv: 'Lån från ägare (AB)',
+    name_en: 'Shareholder loan received (AB)',
     group: 'private_transfers',
     direction: 'transfer',
     entity_applicability: 'aktiebolag',
-    debit_account: '2893',
+    debit_account: '1930',
+    credit_account: '2393',
+    vat_treatment: null,
+    vat_rate: 0,
+    deductibility: 'non_deductible',
+    mcc_codes: [],
+    keywords: ['aktieägare', 'lån', 'shareholder', 'skuld till ägare', 'insättning', 'tillskott'],
+    risk_level: 'LOW',
+    requires_review: true,
+    impact_score: 6,
+    auto_match_confidence: 0.75,
+    default_private: false,
+    fallback_category: 'income_other',
+    description_sv: 'Ägare lånar pengar till bolaget (skuld till ägare)',
+    common: true,
+  },
+  {
+    id: 'shareholder_loan_disbursed',
+    name_sv: 'Fordran på ägare (AB)',
+    name_en: 'Shareholder loan disbursed (AB)',
+    group: 'private_transfers',
+    direction: 'transfer',
+    entity_applicability: 'aktiebolag',
+    debit_account: '1680',
     credit_account: '1930',
     vat_treatment: null,
     vat_rate: 0,
     deductibility: 'non_deductible',
     mcc_codes: [],
-    keywords: ['aktieägare', 'lån', 'shareholder', 'skuld till ägare'],
-    risk_level: 'LOW',
+    keywords: ['aktieägare', 'lån till ägare', 'shareholder loan', 'fordran ägare'],
+    risk_level: 'HIGH',
     requires_review: true,
     impact_score: 6,
-    auto_match_confidence: 0.75,
+    auto_match_confidence: 0.70,
     default_private: true,
     fallback_category: 'private',
-    description_sv: 'Utbetalning bokförd som skuld till aktieägare',
+    description_sv: 'Bolaget betalar ut till ägare (fordran på ägare)',
+    common: false,
   },
   {
     id: 'private_expense',
@@ -1168,6 +1535,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: true,
     fallback_category: 'private',
     description_sv: 'Privat kostnad betald från företagskonto',
+    common: false,
   },
 
   // --- EQUIPMENT (2) ---
@@ -1193,6 +1561,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_equipment',
     description_sv: 'Inventarier under halva prisbasbeloppet (IT-utrustning, möbler, verktyg)',
+    common: true,
   },
   {
     id: 'equipment_capital',
@@ -1216,6 +1585,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: false,
     fallback_category: 'expense_equipment',
     description_sv: 'Inventarie som ska aktiveras och skrivas av',
+    common: false,
   },
 ]
 
@@ -1279,6 +1649,26 @@ export function getTemplateGroups(): TemplateGroupInfo[] {
  * Fuzzy search templates by name, keywords, or description.
  * Optionally filter by entity type.
  */
+/**
+ * Account-number matching for template search: an all-digit token prefix-
+ * matches the template's BUSINESS account(s), i.e. the cost/revenue side,
+ * not the settlement side. Matching the settlement leg too would make "1930"
+ * (the default bank account) light up nearly every template, which is noise,
+ * not search. Transfers have no business/settlement split, so both legs
+ * match. AB-variant accounts are included so the search works for both
+ * entity types. Account numbers are identifiers (strings): prefix match only.
+ */
+function templateAccountMatches(t: BookingTemplate, token: string): boolean {
+  if (!/^\d+$/.test(token)) return false
+  const candidates =
+    t.direction === 'expense'
+      ? [t.debit_account, t.debit_account_ab]
+      : t.direction === 'income'
+        ? [t.credit_account, t.credit_account_ab]
+        : [t.debit_account, t.credit_account, t.debit_account_ab, t.credit_account_ab]
+  return candidates.some((acc) => !!acc && acc.startsWith(token))
+}
+
 export function searchTemplates(query: string, entityType?: EntityType): BookingTemplate[] {
   if (!query.trim()) return []
   const q = query.toLowerCase()
@@ -1296,9 +1686,109 @@ export function searchTemplates(query: string, entityType?: EntityType): Booking
       t.name_en.toLowerCase().includes(token) ||
       t.description_sv.toLowerCase().includes(token) ||
       t.keywords.some((kw) => kw.toLowerCase().includes(token)) ||
-      t.id.includes(token)
+      t.id.includes(token) ||
+      templateAccountMatches(t, token)
     )
   })
+}
+
+/**
+ * Get common templates, filtered by entity type and direction.
+ */
+export function getCommonTemplates(
+  entityType?: EntityType,
+  direction?: 'expense' | 'income' | 'transfer'
+): BookingTemplate[] {
+  return BOOKING_TEMPLATES.filter((t) => {
+    if (!t.common) return false
+    if (entityType && t.entity_applicability !== 'all' && t.entity_applicability !== entityType) return false
+    if (direction && t.direction !== direction) return false
+    return true
+  })
+}
+
+/**
+ * Get advanced (non-common) templates, filtered by entity type and direction.
+ */
+export function getAdvancedTemplates(
+  entityType?: EntityType,
+  direction?: 'expense' | 'income' | 'transfer'
+): BookingTemplate[] {
+  return BOOKING_TEMPLATES.filter((t) => {
+    if (t.common) return false
+    if (entityType && t.entity_applicability !== 'all' && t.entity_applicability !== entityType) return false
+    if (direction && t.direction !== direction) return false
+    return true
+  })
+}
+
+/**
+ * Validate that a template is valid for the given entity type.
+ */
+export function validateTemplateForEntity(
+  template: BookingTemplate,
+  entityType: EntityType
+): { valid: boolean; error?: string } {
+  if (template.entity_applicability === 'all') return { valid: true }
+  if (template.entity_applicability === entityType) return { valid: true }
+  return {
+    valid: false,
+    error: `Template "${template.name_sv}" is only valid for ${template.entity_applicability}. Your entity type is ${entityType}.`,
+  }
+}
+
+/**
+ * Common Swedish bank-description prefixes/suffixes that describe HOW a payment
+ * was made, not WHAT was purchased. These get stripped before keyword matching
+ * so a transaction text like "milersättning april Överföring via internet" no
+ * longer collides with the `telecom_internet` template's `internet` keyword.
+ *
+ * Order matters: list longer phrases first so substring removal hits them
+ * before shorter ones (e.g. "överföring via internet" before "internet").
+ */
+const BANK_NOISE_PHRASES: readonly string[] = [
+  'överföring via internet',
+  'överföring via mobil',
+  'överföring via app',
+  'överföring inom bank',
+  'överföring mellan konton',
+  'internetbetalning',
+  'mobilbetalning',
+  'direktbetalning',
+  'direktöverföring',
+  'autogirobetalning',
+  'autogiro',
+  'bg-betalning',
+  'bg betalning',
+  'pg-betalning',
+  'pg betalning',
+  'bgmax',
+  'bg-inb',
+  'plusgiro',
+  'bankgiro',
+  'swish till',
+  'swish från',
+  'swish-betalning',
+  'kortköp',
+  'kortbetalning',
+  'webbköp',
+  'överföring',
+  'insättning',
+]
+
+/**
+ * Strip bank-payment-method noise from a description so the substring matcher
+ * doesn't match on the bank's own prefix vocabulary. Operates on lowercase
+ * input and collapses the whitespace it leaves behind.
+ */
+export function stripBankNoise(lowerText: string): string {
+  let out = lowerText
+  for (const phrase of BANK_NOISE_PHRASES) {
+    if (out.includes(phrase)) {
+      out = out.split(phrase).join(' ')
+    }
+  }
+  return out.replace(/\s+/g, ' ').trim()
 }
 
 /**
@@ -1315,7 +1805,10 @@ export function findMatchingTemplates(
 
   const descLower = (transaction.description || '').toLowerCase()
   const merchantLower = (transaction.merchant_name || '').toLowerCase()
-  const searchText = `${descLower} ${merchantLower}`
+  const rawSearchText = `${descLower} ${merchantLower}`
+  // Strip bank-method noise so e.g. "Överföring via internet" doesn't make
+  // the matcher believe the merchant is "Internet" (→ 6230 telecom).
+  const searchText = stripBankNoise(rawSearchText)
 
   for (const t of BOOKING_TEMPLATES) {
     // Filter entity applicability
@@ -1365,6 +1858,15 @@ export function findMatchingTemplates(
 }
 
 /**
+ * Whether an account number sits in the reverse-charge basbelopp range
+ * (44xx/45xx series, ruta 20-24 inputs). Used to skip redundant basis
+ * emission when the template already books to such an account.
+ */
+function isBasisAccount(account: string): boolean {
+  return /^4[45]\d{2}$/.test(account)
+}
+
+/**
  * Convert a booking template into a MappingResult.
  * Follows the same pattern as buildMappingResultFromCategory in category-mapping.ts.
  */
@@ -1384,15 +1886,33 @@ export function buildMappingResultFromTemplate(
     if (template.credit_account_ab) creditAccount = template.credit_account_ab
   }
 
+  // Always work in SEK. For non-SEK transactions, resolve the SEK-equivalent
+  // (via amount_sek or amount * exchange_rate); for SEK rows this is a no-op.
+  // Without this, VAT and reverse-charge lines would be emitted in the
+  // original currency and the resulting verifikation would mix currencies.
+  const absAmount = Math.abs(resolveSekAmount(
+    transaction.amount,
+    transaction.amount_sek,
+    transaction.currency,
+    transaction.exchange_rate
+  ))
+
   // Generate VAT lines
   const vatLines: VatJournalLine[] = []
   if (isBusiness && template.vat_treatment && template.deductibility !== 'non_deductible') {
     const vatRate = getVatRate(template.vat_treatment)
 
     if (template.vat_treatment === 'reverse_charge' && isExpense) {
-      // EU reverse charge: fiktiv moms (offsetting entries)
-      const absAmount = Math.abs(transaction.amount)
-      const rcLines = generateReverseChargeLines(absAmount)
+      // EU/non-EU/domestic reverse charge: emit BOTH the fiktiv-moms pair
+      // (2645|2647 / 2614) AND the basbelopp pair (44xx|45xx / 4598). The
+      // basbelopp pair populates momsdeklaration rutor 20-24; without it
+      // Skatteverket rejects with FK004 ("ruta 30-32 utan motsvarande
+      // basbelopp i 20-24", ML 13 kap kräver båda sidor).
+      const supplierType = template.reverse_charge_supplier_type ?? 'eu_business'
+      const isDomestic = supplierType === 'swedish_business'
+      const rcRate = 0.25 // fiktiv moms rate; current templates are 25%
+
+      const rcLines = generateReverseChargeLines(absAmount, rcRate, isDomestic)
       for (const rcl of rcLines) {
         vatLines.push({
           account_number: rcl.account_number,
@@ -1401,9 +1921,22 @@ export function buildMappingResultFromTemplate(
           description: rcl.line_description || '',
         })
       }
+
+      // Skip basbelopp emission if the template already books the expense
+      // directly to a basis account (44xx/45xx series): would double-count.
+      if (!isBasisAccount(debitAccount)) {
+        const basisLines = generateReverseChargeBasisLines(absAmount, rcRate, supplierType)
+        for (const bl of basisLines) {
+          vatLines.push({
+            account_number: bl.account_number,
+            debit_amount: bl.debit_amount,
+            credit_amount: bl.credit_amount,
+            description: bl.line_description || '',
+          })
+        }
+      }
     } else if (vatRate > 0 && isExpense) {
       // Input VAT deduction
-      const absAmount = Math.abs(transaction.amount)
       const vatLine = generateInputVatLine(absAmount, vatRate)
       if (vatLine) {
         vatLines.push({
@@ -1415,8 +1948,7 @@ export function buildMappingResultFromTemplate(
       }
     } else if (vatRate > 0 && !isExpense) {
       // Output VAT (income)
-      const grossAmount = Math.abs(transaction.amount)
-      const vatAmount = Math.round((grossAmount * vatRate / (1 + vatRate)) * 100) / 100
+      const vatAmount = Math.round((absAmount * vatRate / (1 + vatRate)) * 100) / 100
       let vatAccount: string
       switch (template.vat_treatment) {
         case 'standard_25': vatAccount = '2611'; break

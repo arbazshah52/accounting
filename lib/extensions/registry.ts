@@ -7,10 +7,11 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 export type ContextFactory = (
   supabase: SupabaseClient,
   userId: string,
+  companyId: string,
   extensionId: string
 ) => ExtensionContext
 
-/** Lazy-loaded context factory — set during initialization */
+/** Lazy-loaded context factory: set during initialization */
 let contextFactory: ContextFactory | null = null
 
 /**
@@ -22,7 +23,7 @@ export function setContextFactory(factory: ContextFactory): void {
 }
 
 /**
- * Extension Registry — singleton that manages extension lifecycle.
+ * Extension Registry: singleton that manages extension lifecycle.
  *
  * - register() stores extension and wires event handlers to the bus
  * - unregister() unhooks handlers and removes extension
@@ -41,7 +42,7 @@ class ExtensionRegistry {
    */
   register(extension: Extension): void {
     if (this.extensions.has(extension.id)) {
-      // Extension already registered — skip silently (expected during hot reloads)
+      // Extension already registered: skip silently (expected during hot reloads)
       return
     }
 
@@ -52,17 +53,18 @@ class ExtensionRegistry {
     if (extension.eventHandlers) {
       for (const { eventType, handler } of extension.eventHandlers) {
         // Wrap handler to inject ExtensionContext as second argument
-        const wrappedHandler = async (payload: { userId: string; [key: string]: unknown }) => {
+        const wrappedHandler = async (payload: { userId: string; companyId?: string; [key: string]: unknown }) => {
           let ctx: ExtensionContext | undefined
           if (contextFactory && payload.userId) {
             try {
               // Dynamic import to avoid circular deps at module load time
               const { createClient } = await import('@/lib/supabase/server')
               const supabase = await createClient()
-              ctx = contextFactory(supabase, payload.userId, extension.id)
+              const companyId = payload.companyId ?? payload.userId // fallback for legacy events
+              ctx = contextFactory(supabase, payload.userId, companyId, extension.id)
             } catch {
               // Context creation failed (e.g. no request cookies in cron jobs).
-              // Handler still gets called — ctx will be undefined.
+              // Handler still gets called: ctx will be undefined.
             }
           }
           return handler(payload, ctx)

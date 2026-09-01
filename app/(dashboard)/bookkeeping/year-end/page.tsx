@@ -1,700 +1,456 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
-import Link from 'next/link'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { Button } from '@/components/ui/button'
-import { Badge } from '@/components/ui/badge'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import { useFiscalPeriods } from '@/lib/reference-data/hooks'
+import { invalidateReferenceData } from '@/lib/reference-data/invalidate'
+import { useRouter, useSearchParams } from 'next/navigation'
+import { Card, CardContent } from '@/components/ui/card'
+import { EmptyState } from '@/components/ui/empty-state'
+import { AttnLine } from '@/components/ui/attn-line'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { ContextPicker } from '@/components/common/ContextPicker'
 import { Skeleton } from '@/components/ui/skeleton'
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/table'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
-import { SuccessAnimation } from '@/components/ui/success-animation'
+import { CalendarPlus, Check, Lock } from 'lucide-react'
+import { cn } from '@/lib/utils'
 import { useToast } from '@/components/ui/use-toast'
-import {
-  CheckCircle2,
-  AlertCircle,
-  AlertTriangle,
-  ArrowLeft,
-  ArrowRight,
-  Loader2,
-  Lock,
-  BookOpen,
-  ChevronDown,
-  ChevronUp,
-} from 'lucide-react'
-import { AccountNumber } from '@/components/ui/account-number'
-import type {
-  FiscalPeriod,
-  YearEndValidation,
-  YearEndPreview,
-  YearEndResult,
-} from '@/types'
+import { getErrorMessage } from '@/lib/errors/get-error-message'
+import type { FiscalPeriod, YearEndPreview, YearEndResult } from '@/types'
+import type { BokslutReadinessReport } from '@/lib/bokslut/readiness-aggregator'
+import { PreflightStep } from '@/components/bookkeeping/year-end/PreflightStep'
+import { DispositionsStep } from '@/components/bookkeeping/year-end/DispositionsStep'
+import { AccrualsStep } from '@/components/bookkeeping/year-end/AccrualsStep'
+import { PreviewStep } from '@/components/bookkeeping/year-end/PreviewStep'
+import { ExecuteStep } from '@/components/bookkeeping/year-end/ExecuteStep'
+import { ResultStep } from '@/components/bookkeeping/year-end/ResultStep'
 
-function formatAmount(amount: number): string {
-  return amount.toLocaleString('sv-SE', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })
+type Step = 'preflight' | 'accruals' | 'dispositions' | 'preview' | 'execute' | 'result'
+
+const STEP_ORDER: Step[] = ['preflight', 'accruals', 'dispositions', 'preview', 'execute', 'result']
+const STEP_LABELS: Record<Step, string> = {
+  preflight: 'Kontroll',
+  accruals: 'Periodiseringar',
+  dispositions: 'Dispositioner',
+  preview: 'Förhandsgranska',
+  execute: 'Verkställ',
+  result: 'Klart',
 }
 
-const STEP_LABELS = ['Välj period', 'Validering', 'Förhandsgranskning', 'Genomför']
+interface PeriodOption {
+  id: string
+  name: string
+  period_start: string
+  period_end: string
+  /**
+   * True when the period can actually be closed here (open, ended, no closing
+   * entry). The dropdown can also hold a known-but-ineligible period from the
+   * URL; the klarmarkera affordance must not render for that one.
+   */
+  eligible: boolean
+}
 
 export default function YearEndPage() {
+  const router = useRouter()
+  const searchParams = useSearchParams()
   const { toast } = useToast()
 
-  const [step, setStep] = useState(0)
-  const [periods, setPeriods] = useState<FiscalPeriod[]>([])
-  const [selectedPeriodId, setSelectedPeriodId] = useState('')
-  const [validation, setValidation] = useState<YearEndValidation | null>(null)
+  // ---- Period selection ----
+  const [periods, setPeriods] = useState<PeriodOption[] | null>(null)
+  // Whether the company has ANY fiscal periods (eligible or not) — separates
+  // "inget att stänga ännu" from "inget räkenskapsår har skapats".
+  const [hasAnyPeriods, setHasAnyPeriods] = useState(true)
+  const [periodsError, setPeriodsError] = useState<string | null>(null)
+  const [selectedPeriodId, setSelectedPeriodId] = useState<string | null>(
+    searchParams.get('period') ?? null,
+  )
+
+  // ---- Wizard state ----
+  const [step, setStep] = useState<Step>('preflight')
+  const [report, setReport] = useState<BokslutReadinessReport | null>(null)
+  const [reportLoading, setReportLoading] = useState(false)
+  const [reportError, setReportError] = useState<string | null>(null)
   const [preview, setPreview] = useState<YearEndPreview | null>(null)
-  const [result, setResult] = useState<YearEndResult | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [loadingPeriods, setLoadingPeriods] = useState(true)
+  const [previewLoading, setPreviewLoading] = useState(false)
+  const [previewError, setPreviewError] = useState<string | null>(null)
   const [executing, setExecuting] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const [showConfirmDialog, setShowConfirmDialog] = useState(false)
-  const [showLinesDetail, setShowLinesDetail] = useState(false)
-  const [showSuccess, setShowSuccess] = useState(false)
+  const [executeError, setExecuteError] = useState<string | null>(null)
+  const [result, setResult] = useState<YearEndResult | null>(null)
+  const [navigationBlocked, setNavigationBlocked] = useState(false)
 
-  const selectedPeriod = periods.find((p) => p.id === selectedPeriodId)
-
+  // ---- Eligible periods, from the session-cached list (lib/reference-data) ----
+  // Recomputed whenever the cached list changes: the close actions below
+  // invalidate it, which is what drops a just-closed year out of the picker.
+  const { periods: allPeriods, isLoading: periodsLoading, error: periodsFetchError } = useFiscalPeriods()
   useEffect(() => {
-    fetchPeriods()
-  }, [])
-
-  async function fetchPeriods() {
-    try {
-      const res = await fetch('/api/bookkeeping/fiscal-periods')
-      const { data } = await res.json()
-      const allPeriods: FiscalPeriod[] = data || []
-      setPeriods(allPeriods)
-      // Pre-select first open period
-      const openPeriod = allPeriods.find((p) => !p.is_closed)
-      if (openPeriod) {
-        setSelectedPeriodId(openPeriod.id)
-      }
-    } catch {
-      toast({ title: 'Fel', description: 'Kunde inte hämta räkenskapsår', variant: 'destructive' })
-    } finally {
-      setLoadingPeriods(false)
+    if (periodsLoading) return
+    if (periodsFetchError) {
+      setPeriodsError('Kunde inte hämta perioder')
+      return
     }
-  }
+    const all: FiscalPeriod[] = allPeriods
+    const today = new Date().toISOString().split('T')[0]
+    const eligible: PeriodOption[] = all
+      .filter((p) => !p.is_closed && !p.closing_entry_id && p.period_end <= today)
+      .map((p) => ({ ...p, eligible: true }))
+    // Oldest first: accountants close in order.
+    eligible.sort((a, b) => a.period_start.localeCompare(b.period_start))
+    setHasAnyPeriods(all.length > 0)
 
-  const fetchValidationAndPreview = useCallback(async () => {
-    if (!selectedPeriodId) return
-    setLoading(true)
-    setError(null)
-    setValidation(null)
-    setPreview(null)
-
-    try {
-      const res = await fetch(`/api/bookkeeping/fiscal-periods/${selectedPeriodId}/year-end`)
-      const json = await res.json()
-
-      if (!res.ok) {
-        setError(json.error || 'Kunde inte validera perioden')
-        return
+    // The URL ?period= param may point anywhere: at an ineligible period
+    // (e.g. a year that has not ended) or, after a company switch, at a
+    // period that does not exist in this company at all. An unknown id is
+    // reset to the first eligible period; a known-but-ineligible one is
+    // kept selectable in the dropdown so the user can navigate away from
+    // it instead of being stuck (the readiness step explains why it
+    // cannot be closed).
+    let options = eligible
+    if (selectedPeriodId) {
+      const known = all.find((p) => p.id === selectedPeriodId)
+      if (!known) {
+        setSelectedPeriodId(eligible.length > 0 ? eligible[0].id : null)
+      } else if (!eligible.some((p) => p.id === selectedPeriodId)) {
+        options = [...eligible, { ...known, eligible: false }].sort((a, b) =>
+          a.period_start.localeCompare(b.period_start),
+        )
       }
+    } else if (eligible.length > 0) {
+      setSelectedPeriodId(eligible[0].id)
+    }
+    setPeriods(options)
+  }, [selectedPeriodId, allPeriods, periodsLoading, periodsFetchError])
 
-      setValidation(json.data.validation)
-      setPreview(json.data.preview)
-    } catch {
-      setError('Nätverksfel vid validering')
-    } finally {
-      setLoading(false)
+  // ---- Sync selected period to URL so users can bookmark / share ----
+  useEffect(() => {
+    if (!selectedPeriodId) return
+    const params = new URLSearchParams(searchParams.toString())
+    if (params.get('period') === selectedPeriodId) return
+    params.set('period', selectedPeriodId)
+    router.replace(`/bookkeeping/year-end?${params.toString()}`, { scroll: false })
+  }, [selectedPeriodId, router, searchParams])
+
+  // ---- Fetch readiness report whenever selected period changes ----
+  useEffect(() => {
+    if (!selectedPeriodId) return
+    let cancelled = false
+    setReportLoading(true)
+    setReportError(null)
+    setReport(null)
+    fetch(`/api/bookkeeping/fiscal-periods/${selectedPeriodId}/bokslut-readiness`)
+      .then(async (res) => {
+        const body = await res.json()
+        if (cancelled) return
+        if (!res.ok) {
+          setReportError(getErrorMessage(body?.error) ?? 'Kunde inte ladda bokslutskontroll')
+          return
+        }
+        setReport(body.data as BokslutReadinessReport)
+      })
+      .catch(() => {
+        if (!cancelled) setReportError('Kunde inte ladda bokslutskontroll')
+      })
+      .finally(() => {
+        if (!cancelled) setReportLoading(false)
+      })
+    return () => {
+      cancelled = true
     }
   }, [selectedPeriodId])
 
-  async function executeYearEnd() {
-    setShowConfirmDialog(false)
-    setExecuting(true)
-    setError(null)
+  // ---- Step navigation ----
+  const goToPreview = useCallback(async () => {
+    if (!selectedPeriodId) return
+    setPreviewLoading(true)
+    setPreviewError(null)
+    setStep('preview')
+    try {
+      const res = await fetch(`/api/bookkeeping/fiscal-periods/${selectedPeriodId}/year-end`)
+      const body = await res.json()
+      if (!res.ok) {
+        setPreviewError(getErrorMessage(body?.error) ?? 'Kunde inte hämta förhandsgranskning')
+        return
+      }
+      setPreview(body.data.preview as YearEndPreview)
+    } catch (err) {
+      setPreviewError(getErrorMessage(err))
+    } finally {
+      setPreviewLoading(false)
+    }
+  }, [selectedPeriodId])
 
+  const executeYearEnd = useCallback(async () => {
+    if (!selectedPeriodId) return
+    setExecuting(true)
+    setExecuteError(null)
     try {
       const res = await fetch(`/api/bookkeeping/fiscal-periods/${selectedPeriodId}/year-end`, {
         method: 'POST',
       })
-      const json = await res.json()
-
+      const body = await res.json()
       if (!res.ok) {
-        setError(json.error || 'Årsbokslut misslyckades')
-        toast({ title: 'Fel', description: json.error || 'Årsbokslut misslyckades', variant: 'destructive' })
+        // body.error.message is the localized Swedish message picked by
+        // the structured-error registry. Do NOT interpolate raw details
+        // here: they can contain DB-sourced strings (V2.3 finding).
+        setExecuteError(getErrorMessage(body?.error) ?? 'Bokslutet kunde inte verkställas')
         return
       }
-
-      setResult(json.data)
-      setShowSuccess(true)
-    } catch {
-      setError('Nätverksfel vid genomförande')
-      toast({ title: 'Fel', description: 'Nätverksfel vid genomförande', variant: 'destructive' })
+      setResult(body.data as YearEndResult)
+      setStep('result')
+      // The period is now closed: every picker and form reads the cached list.
+      void invalidateReferenceData('ref:fiscal-periods')
+      toast({
+        title: 'Bokslut verkställt',
+        description: `${report?.period.name ?? 'Perioden'} är stängd.`,
+      })
+    } catch (err) {
+      setExecuteError(getErrorMessage(err))
     } finally {
       setExecuting(false)
     }
-  }
+  }, [selectedPeriodId, report?.period.name, toast])
 
-  function goToStep(nextStep: number) {
-    if (nextStep === 1 && !validation) {
-      fetchValidationAndPreview()
+  const currentStepIndex = STEP_ORDER.indexOf(step)
+
+  const showWizard = useMemo(
+    () => selectedPeriodId !== null && (periods?.length ?? 0) > 0,
+    [selectedPeriodId, periods],
+  )
+
+  // ---- Klarmarkera: year already closed in a previous bookkeeping system ----
+  // Imported historical years (SIE) land here as "pending bokslut" even though
+  // the bokslut was done in the old software. The confirm dialog POSTs
+  // close-external, which closes + locks the period without a closing entry.
+  const [confirmExternalOpen, setConfirmExternalOpen] = useState(false)
+  const selectedOption = periods?.find((p) => p.id === selectedPeriodId) ?? null
+
+  const markClosedExternally = useCallback(async () => {
+    if (!selectedPeriodId) return
+    try {
+      const res = await fetch(
+        `/api/bookkeeping/fiscal-periods/${selectedPeriodId}/close-external`,
+        { method: 'POST' },
+      )
+      const body = await res.json()
+      if (!res.ok) {
+        toast({
+          title: 'Kunde inte klarmarkera perioden',
+          description: getErrorMessage(body?.error),
+          variant: 'destructive',
+        })
+        return
+      }
+      toast({
+        title: 'Perioden klarmarkerad',
+        description: `${selectedOption?.name ?? 'Perioden'} är nu markerad som avslutad i tidigare program.`,
+      })
+      // Drop back to "no selection" and refresh the cached list: the effect
+      // above picks the next eligible period (the marked one no longer
+      // qualifies).
+      setPeriods(null)
+      setSelectedPeriodId(null)
+      setStep('preflight')
+      await invalidateReferenceData('ref:fiscal-periods')
+    } catch (err) {
+      toast({
+        title: 'Kunde inte klarmarkera perioden',
+        description: getErrorMessage(err),
+        variant: 'destructive',
+      })
     }
-    setStep(nextStep)
-  }
-
-  function getPeriodStatus(period: FiscalPeriod) {
-    if (period.is_closed) return { label: 'Stängd', variant: 'secondary' as const }
-    if (period.locked_at) return { label: 'Låst', variant: 'outline' as const }
-    return { label: 'Öppen', variant: 'default' as const }
-  }
+  }, [selectedPeriodId, selectedOption?.name, toast])
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-3xl font-bold tracking-tight">Årsbokslut</h1>
-          <p className="text-muted-foreground">
-            Stäng räkenskapsåret och generera ingående balanser
-          </p>
-        </div>
-        <Button variant="outline" asChild>
-          <Link href="/bookkeeping">
-            <ArrowLeft className="mr-2 h-4 w-4" />
-            Bokföring
-          </Link>
-        </Button>
-      </div>
-
-      {/* Step indicator */}
-      <div className="flex items-center gap-2">
-        {STEP_LABELS.map((label, i) => (
-          <div key={label} className="flex items-center gap-2">
-            <div className="flex items-center gap-1.5">
-              <div
-                className={`flex h-7 w-7 items-center justify-center rounded-full text-xs font-medium ${
-                  i < step
-                    ? 'bg-primary text-primary-foreground'
-                    : i === step
-                      ? 'bg-primary text-primary-foreground ring-2 ring-primary/30'
-                      : 'bg-muted text-muted-foreground'
-                }`}
-              >
-                {i < step ? <CheckCircle2 className="h-4 w-4" /> : i + 1}
-              </div>
-              <span
-                className={`text-sm hidden sm:inline ${
-                  i === step ? 'font-medium' : 'text-muted-foreground'
-                }`}
-              >
-                {label}
-              </span>
-            </div>
-            {i < STEP_LABELS.length - 1 && (
-              <div className={`h-px w-8 ${i < step ? 'bg-primary' : 'bg-border'}`} />
-            )}
-          </div>
-        ))}
-      </div>
-
-      {/* Error banner */}
-      {error && (
-        <Card className="border-destructive">
-          <CardContent className="flex items-center gap-3 py-4">
-            <AlertCircle className="h-5 w-5 text-destructive flex-shrink-0" />
-            <p className="text-sm text-destructive">{error}</p>
-          </CardContent>
-        </Card>
-      )}
-
-      {/* Step 0: Period Selection */}
-      {step === 0 && (
-        <Card>
-          <CardHeader>
-            <CardTitle>Välj räkenskapsår att stänga</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            {loadingPeriods ? (
-              <div className="space-y-3">
-                <Skeleton className="h-10 w-full" />
-                <Skeleton className="h-10 w-full" />
-              </div>
-            ) : periods.length === 0 ? (
-              <p className="text-muted-foreground text-sm">
-                Inga räkenskapsår hittades. Skapa ett räkenskapsår först.
-              </p>
-            ) : (
-              <>
-                <div className="space-y-2">
-                  {periods.map((period) => {
-                    const status = getPeriodStatus(period)
-                    const isSelected = period.id === selectedPeriodId
-                    return (
-                      <button
-                        key={period.id}
-                        onClick={() => setSelectedPeriodId(period.id)}
-                        disabled={period.is_closed}
-                        className={`w-full flex items-center justify-between rounded-lg border p-4 text-left transition-colors ${
-                          isSelected
-                            ? 'border-primary bg-primary/5'
-                            : period.is_closed
-                              ? 'border-border bg-muted/50 opacity-60 cursor-not-allowed'
-                              : 'border-border hover:border-primary/50 hover:bg-muted/30'
-                        }`}
-                      >
-                        <div>
-                          <p className="font-medium">{period.name}</p>
-                          <p className="text-sm text-muted-foreground">
-                            {period.period_start} – {period.period_end}
-                          </p>
-                        </div>
-                        <Badge variant={status.variant}>{status.label}</Badge>
-                      </button>
-                    )
-                  })}
-                </div>
-
-                <div className="flex justify-end">
-                  <Button
-                    onClick={() => goToStep(1)}
-                    disabled={!selectedPeriodId || (selectedPeriod?.is_closed ?? false)}
-                  >
-                    Nästa
-                    <ArrowRight className="ml-2 h-4 w-4" />
-                  </Button>
-                </div>
-              </>
-            )}
-          </CardContent>
-        </Card>
-      )}
-
-      {/* Step 1: Validation */}
-      {step === 1 && (
-        <Card>
-          <CardHeader>
-            <CardTitle>Validering — {selectedPeriod?.name}</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            {loading ? (
-              <div className="space-y-3">
-                <Skeleton className="h-6 w-3/4" />
-                <Skeleton className="h-6 w-1/2" />
-                <Skeleton className="h-6 w-2/3" />
-              </div>
-            ) : validation ? (
-              <>
-                {/* Ready indicator */}
-                <div
-                  className={`flex items-center gap-3 rounded-lg p-4 ${
-                    validation.ready
-                      ? 'bg-green-50 dark:bg-green-950/20'
-                      : 'bg-red-50 dark:bg-red-950/20'
-                  }`}
-                >
-                  {validation.ready ? (
-                    <CheckCircle2 className="h-6 w-6 text-green-600 dark:text-green-400" />
-                  ) : (
-                    <AlertCircle className="h-6 w-6 text-red-600 dark:text-red-400" />
-                  )}
-                  <div>
-                    <p className="font-medium">
-                      {validation.ready
-                        ? 'Perioden är redo för årsbokslut'
-                        : 'Perioden kan inte stängas ännu'}
-                    </p>
-                    {!validation.ready && (
-                      <p className="text-sm text-muted-foreground">
-                        Åtgärda felen nedan innan du kan fortsätta
-                      </p>
-                    )}
-                  </div>
-                </div>
-
-                {/* Errors */}
-                {validation.errors.length > 0 && (
-                  <div className="space-y-2">
-                    <p className="text-sm font-medium text-red-600 dark:text-red-400">Fel som måste åtgärdas</p>
-                    {validation.errors.map((err, i) => (
-                      <div key={i} className="flex items-start gap-2 text-sm">
-                        <AlertCircle className="h-4 w-4 text-red-500 mt-0.5 flex-shrink-0" />
-                        <span>{err}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {/* Warnings */}
-                {validation.warnings.length > 0 && (
-                  <div className="space-y-2">
-                    <p className="text-sm font-medium text-amber-600 dark:text-amber-400">Varningar</p>
-                    {validation.warnings.map((warn, i) => (
-                      <div key={i} className="flex items-start gap-2 text-sm">
-                        <AlertTriangle className="h-4 w-4 text-amber-500 mt-0.5 flex-shrink-0" />
-                        <span>{warn}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {/* Details */}
-                <div className="grid grid-cols-2 gap-4 text-sm">
-                  <div className="rounded-lg border p-3">
-                    <p className="text-muted-foreground">Utkast kvar</p>
-                    <p className="text-lg font-medium">{validation.draftCount}</p>
-                  </div>
-                  <div className="rounded-lg border p-3">
-                    <p className="text-muted-foreground">Saldobalans</p>
-                    <p className="text-lg font-medium">
-                      {validation.trialBalanceBalanced ? 'Balanserad' : 'Obalanserad'}
-                    </p>
-                  </div>
-                </div>
-
-                {/* Voucher gaps */}
-                {validation.voucherGaps.length > 0 && (
-                  <div className="rounded-lg border p-3">
-                    <p className="text-sm font-medium mb-2">Verifikationsnummerluckor</p>
-                    <div className="flex flex-wrap gap-2">
-                      {validation.voucherGaps.map((gap, i) => (
-                        <Badge key={i} variant="outline">
-                          {gap.gap_start}–{gap.gap_end}
-                        </Badge>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </>
-            ) : null}
-
-            <div className="flex justify-between">
-              <Button variant="outline" onClick={() => setStep(0)}>
-                <ArrowLeft className="mr-2 h-4 w-4" />
-                Tillbaka
-              </Button>
-              <div className="flex gap-2">
-                <Button variant="outline" onClick={fetchValidationAndPreview} disabled={loading}>
-                  {loading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                  Validera igen
-                </Button>
-                <Button
-                  onClick={() => goToStep(2)}
-                  disabled={!validation?.ready}
-                >
-                  Nästa
-                  <ArrowRight className="ml-2 h-4 w-4" />
-                </Button>
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-      )}
-
-      {/* Step 2: Preview */}
-      {step === 2 && preview && (
-        <div className="space-y-4">
-          {/* Net result highlight */}
-          <Card>
-            <CardContent className="py-6">
-              <div className="text-center">
-                <p className="text-sm text-muted-foreground mb-1">Årets resultat</p>
-                <p
-                  className={`text-4xl font-bold tracking-tight ${
-                    preview.netResult >= 0 ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'
-                  }`}
-                >
-                  {formatAmount(preview.netResult)} kr
-                </p>
-                <p className="text-sm text-muted-foreground mt-2">
-                  Bokförs på {preview.closingAccount} — {preview.closingAccountName}
-                </p>
-              </div>
-            </CardContent>
-          </Card>
-
-          {/* Result account summary */}
-          <Card>
-            <CardHeader>
-              <CardTitle>Resultatkonton som nollställs</CardTitle>
-            </CardHeader>
-            <CardContent>
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Konto</TableHead>
-                    <TableHead>Namn</TableHead>
-                    <TableHead className="text-right">Belopp</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {preview.resultAccountSummary.map((account) => (
-                    <TableRow key={account.account_number}>
-                      <TableCell><AccountNumber number={account.account_number} name={account.account_name} /></TableCell>
-                      <TableCell>{account.account_name}</TableCell>
-                      <TableCell className="text-right font-mono">
-                        {formatAmount(account.amount)} kr
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </CardContent>
-          </Card>
-
-          {/* Closing journal lines (expandable) */}
-          <Card>
-            <CardHeader>
-              <button
-                onClick={() => setShowLinesDetail(!showLinesDetail)}
-                className="flex items-center justify-between w-full"
-              >
-                <CardTitle>Bokslutsverifikation ({preview.closingLines.length} rader)</CardTitle>
-                {showLinesDetail ? (
-                  <ChevronUp className="h-5 w-5 text-muted-foreground" />
-                ) : (
-                  <ChevronDown className="h-5 w-5 text-muted-foreground" />
-                )}
-              </button>
-            </CardHeader>
-            {showLinesDetail && (
-              <CardContent>
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Konto</TableHead>
-                      <TableHead>Beskrivning</TableHead>
-                      <TableHead className="text-right">Debet</TableHead>
-                      <TableHead className="text-right">Kredit</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {preview.closingLines.map((line, i) => (
-                      <TableRow key={i}>
-                        <TableCell><AccountNumber number={line.account_number} /></TableCell>
-                        <TableCell>{line.line_description}</TableCell>
-                        <TableCell className="text-right font-mono">
-                          {line.debit_amount > 0 ? formatAmount(line.debit_amount) : ''}
-                        </TableCell>
-                        <TableCell className="text-right font-mono">
-                          {line.credit_amount > 0 ? formatAmount(line.credit_amount) : ''}
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                    {/* Totals row */}
-                    <TableRow className="font-medium border-t-2">
-                      <TableCell colSpan={2}>Summa</TableCell>
-                      <TableCell className="text-right font-mono">
-                        {formatAmount(
-                          preview.closingLines.reduce((sum, l) => sum + l.debit_amount, 0)
-                        )}
-                      </TableCell>
-                      <TableCell className="text-right font-mono">
-                        {formatAmount(
-                          preview.closingLines.reduce((sum, l) => sum + l.credit_amount, 0)
-                        )}
-                      </TableCell>
-                    </TableRow>
-                  </TableBody>
-                </Table>
-              </CardContent>
-            )}
-          </Card>
-
-          {/* Navigation */}
-          <div className="flex justify-between">
-            <Button variant="outline" onClick={() => setStep(1)}>
-              <ArrowLeft className="mr-2 h-4 w-4" />
-              Tillbaka
-            </Button>
-            <Button onClick={() => goToStep(3)}>
-              Nästa
-              <ArrowRight className="ml-2 h-4 w-4" />
-            </Button>
-          </div>
-        </div>
-      )}
-
-      {/* Step 3: Execute */}
-      {step === 3 && !result && (
-        <Card>
-          <CardHeader>
-            <CardTitle>Genomför årsbokslut</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="rounded-lg border p-4 space-y-3">
-              <p className="text-sm text-muted-foreground">
-                Följande åtgärder kommer att genomföras:
-              </p>
-              <ul className="space-y-2 text-sm">
-                <li className="flex items-start gap-2">
-                  <BookOpen className="h-4 w-4 mt-0.5 text-muted-foreground flex-shrink-0" />
-                  Bokslutsverifikation skapas med {preview?.closingLines.length} rader
-                </li>
-                <li className="flex items-start gap-2">
-                  <Lock className="h-4 w-4 mt-0.5 text-muted-foreground flex-shrink-0" />
-                  Perioden {selectedPeriod?.name} låses och stängs permanent
-                </li>
-                <li className="flex items-start gap-2">
-                  <ArrowRight className="h-4 w-4 mt-0.5 text-muted-foreground flex-shrink-0" />
-                  Nytt räkenskapsår skapas med ingående balanser
-                </li>
-              </ul>
-              {preview && (
-                <div className="pt-2 border-t">
-                  <p className="text-sm">
-                    Årets resultat:{' '}
-                    <span className="font-medium">
-                      {formatAmount(preview.netResult)} kr
-                    </span>{' '}
-                    → {preview.closingAccount} ({preview.closingAccountName})
-                  </p>
-                </div>
-              )}
-            </div>
-
-            <div className="rounded-lg bg-amber-50 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800 p-4">
-              <div className="flex items-start gap-3">
-                <AlertTriangle className="h-5 w-5 text-amber-600 dark:text-amber-400 flex-shrink-0 mt-0.5" />
-                <div>
-                  <p className="text-sm font-medium text-amber-800 dark:text-amber-200">
-                    Denna åtgärd kan inte ångras
-                  </p>
-                  <p className="text-sm text-amber-700 dark:text-amber-300 mt-1">
-                    Perioden stängs permanent enligt Bokföringslagen. Säkerställ att alla bokföringar
-                    är korrekta innan du fortsätter.
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            <div className="flex justify-between">
-              <Button variant="outline" onClick={() => setStep(2)}>
-                <ArrowLeft className="mr-2 h-4 w-4" />
-                Tillbaka
-              </Button>
-              <Button
-                variant="destructive"
-                onClick={() => setShowConfirmDialog(true)}
-                disabled={executing}
-              >
-                {executing && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                Genomför årsbokslut
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
-      )}
-
-      {/* Step 3: Success state */}
-      {step === 3 && result && (
-        <Card>
-          <CardContent className="py-8">
-            <div className="text-center space-y-4">
-              <div className="flex justify-center">
-                <div className="flex h-16 w-16 items-center justify-center rounded-full bg-green-100 dark:bg-green-950/30">
-                  <CheckCircle2 className="h-8 w-8 text-green-600 dark:text-green-400" />
-                </div>
-              </div>
-              <div>
-                <h2 className="text-xl font-semibold">Årsbokslutet är genomfört</h2>
-                <p className="text-muted-foreground mt-1">
-                  {selectedPeriod?.name} har stängts och ett nytt räkenskapsår har skapats.
-                </p>
-              </div>
-
-              <div className="grid gap-3 max-w-md mx-auto text-left">
-                <div className="flex items-center justify-between rounded-lg border p-3 text-sm">
-                  <span className="text-muted-foreground">Bokslutsverifikation</span>
-                  <Link
-                    href="/bookkeeping"
-                    className="text-primary hover:underline font-medium"
-                  >
-                    Visa
-                  </Link>
-                </div>
-                <div className="flex items-center justify-between rounded-lg border p-3 text-sm">
-                  <span className="text-muted-foreground">Period stängd</span>
-                  <Badge variant="secondary">
-                    <Lock className="mr-1 h-3 w-3" />
-                    Stängd
-                  </Badge>
-                </div>
-                <div className="flex items-center justify-between rounded-lg border p-3 text-sm">
-                  <span className="text-muted-foreground">Nytt räkenskapsår</span>
-                  <span className="font-medium">{result.nextPeriod.name}</span>
-                </div>
-                <div className="flex items-center justify-between rounded-lg border p-3 text-sm">
-                  <span className="text-muted-foreground">Ingående balanser</span>
-                  <Badge variant="default">
-                    <CheckCircle2 className="mr-1 h-3 w-3" />
-                    Skapade
-                  </Badge>
-                </div>
-              </div>
-
-              <div className="pt-4">
-                <Button asChild>
-                  <Link href="/bookkeeping">
-                    <ArrowLeft className="mr-2 h-4 w-4" />
-                    Tillbaka till bokföring
-                  </Link>
-                </Button>
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-      )}
-
-      {/* Confirmation dialog */}
-      <Dialog open={showConfirmDialog} onOpenChange={setShowConfirmDialog}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Bekräfta årsbokslut</DialogTitle>
-            <DialogDescription>
-              Är du säker på att du vill stänga <strong>{selectedPeriod?.name}</strong>?
-              Denna åtgärd kan inte ångras. Perioden kommer att stängas permanent.
-            </DialogDescription>
-          </DialogHeader>
-          {preview && (
-            <div className="rounded-lg border p-3 text-sm">
-              <p>
-                Årets resultat:{' '}
-                <span className="font-medium">{formatAmount(preview.netResult)} kr</span>
-              </p>
-              <p className="text-muted-foreground">
-                Bokförs på {preview.closingAccount} — {preview.closingAccountName}
-              </p>
-            </div>
+    <div className="space-y-8">
+      <div className="flex items-center justify-between gap-3 flex-wrap">
+        <h1 className="font-display text-2xl leading-8 tracking-tight">Årsbokslut</h1>
+        <div className="flex items-center gap-2">
+          {showWizard && periods && periods.length > 0 && step !== 'result' && (
+            <ContextPicker
+              items={periods.map((p) => ({
+                id: p.id,
+                label: p.name,
+                annotation: `${p.period_start} till ${p.period_end}`,
+              }))}
+              value={selectedPeriodId}
+              disabled={navigationBlocked}
+              onChange={(value) => {
+                setSelectedPeriodId(value)
+                setStep('preflight')
+                setPreview(null)
+                setResult(null)
+                setExecuteError(null)
+              }}
+              triggerLabel={
+                periods.find((p) => p.id === selectedPeriodId)?.name ?? 'Välj period'
+              }
+              ariaLabel="Period"
+            />
           )}
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setShowConfirmDialog(false)}>
-              Avbryt
-            </Button>
-            <Button variant="destructive" onClick={executeYearEnd}>
-              Stäng perioden
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        </div>
+      </div>
 
-      {/* Success animation overlay */}
-      <SuccessAnimation
-        show={showSuccess}
-        title="Årsbokslut genomfört!"
-        description={`${selectedPeriod?.name} har stängts`}
-        variant="celebration"
+      {showWizard && step === 'preflight' && selectedOption?.eligible && !navigationBlocked && (
+        <AttnLine
+          action={{ label: 'Klarmarkera perioden', onClick: () => setConfirmExternalOpen(true) }}
+        >
+          Är bokslutet för {selectedOption.name} redan gjort i ett tidigare bokföringsprogram?
+        </AttnLine>
+      )}
+
+      <ConfirmDialog
+        open={confirmExternalOpen}
+        onOpenChange={setConfirmExternalOpen}
+        title="Klarmarkera perioden?"
+        description={
+          <>
+            {selectedOption?.name ?? 'Perioden'} markeras som avslutad i ett tidigare
+            bokföringsprogram. Perioden stängs och låses: inga nya verifikat kan bokföras i den,
+            och inget bokslutsverifikat skapas här eftersom bokslutet redan finns i det gamla
+            programmet. Rapporter som bygger på periodens bokslut (t.ex. jämförelseår i nästa
+            årsredovisning och INK2 för perioden) kan sakna uppgifter och behöver i så fall
+            hämtas från det tidigare programmet. Åtgärden loggas i behandlingshistoriken.
+          </>
+        }
+        confirmLabel="Klarmarkera"
+        onConfirm={markClosedExternally}
       />
+
+      {periods === null && !periodsError && (
+        <Card>
+          <CardContent className="p-6 space-y-2">
+            <Skeleton className="h-6 w-1/3" />
+            <Skeleton className="h-4 w-full" />
+          </CardContent>
+        </Card>
+      )}
+
+      {periodsError && (
+        <Card>
+          <CardContent className="p-6 text-destructive">{periodsError}</CardContent>
+        </Card>
+      )}
+
+      {periods !== null && periods.length === 0 && (
+        hasAnyPeriods ? (
+          <EmptyState
+            icon={Lock}
+            title="Inga perioder att stänga"
+            description="Det finns ingen öppen räkenskapsperiod vars slutdatum redan har passerat. Bokslut görs efter att periodens slutdatum är passerat."
+          />
+        ) : (
+          <EmptyState
+            icon={CalendarPlus}
+            title="Inget räkenskapsår ännu"
+            description="Bokslut görs per räkenskapsår. Skapa företagets räkenskapsår i bokföringsinställningarna för att komma igång."
+            actionLabel="Öppna bokföringsinställningar"
+            actionHref="/settings/bookkeeping"
+          />
+        )
+      )}
+
+      {/* Stegen (concept scene 34): dots walk check -> filled -> number.
+          Steps behind the current one are clickable for going back; forward
+          navigation stays with each step's own continue action. */}
+      {showWizard && step !== 'result' && (
+        <div
+          className="mx-auto flex w-full max-w-4xl items-center gap-3 overflow-x-auto px-1"
+          role="tablist"
+          aria-label="Bokslutets steg"
+        >
+          {STEP_ORDER.map((s, i) => (
+            <React.Fragment key={s}>
+              {i > 0 && <span className="h-px min-w-4 flex-1 bg-border" aria-hidden="true" />}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={s === step}
+                disabled={navigationBlocked || i >= currentStepIndex}
+                onClick={() => {
+                  if (!navigationBlocked && i < currentStepIndex) setStep(s)
+                }}
+                className={cn(
+                  'group flex shrink-0 items-center gap-2 text-left',
+                  (navigationBlocked || i >= currentStepIndex) && 'cursor-default',
+                )}
+              >
+                <span
+                  className={cn(
+                    'flex h-7 w-7 shrink-0 items-center justify-center rounded-full border text-xs tabular-nums transition-colors duration-150',
+                    i < currentStepIndex
+                      ? 'border-success/40 text-success'
+                      : s === step
+                        ? 'border-foreground bg-foreground text-background'
+                        : 'border-border text-muted-foreground',
+                  )}
+                >
+                  {i < currentStepIndex ? <Check className="h-3.5 w-3.5" aria-hidden="true" /> : i + 1}
+                </span>
+                <span
+                  className={cn(
+                    'text-[12.5px] transition-colors duration-150',
+                    s === step
+                      ? 'font-medium'
+                      : i < currentStepIndex
+                        ? 'text-muted-foreground group-hover:text-foreground'
+                        : 'text-muted-foreground',
+                  )}
+                >
+                  {STEP_LABELS[s]}
+                </span>
+              </button>
+            </React.Fragment>
+          ))}
+        </div>
+      )}
+
+      {showWizard && step === 'preflight' && (
+        <div className="mx-auto w-full max-w-3xl"><PreflightStep
+          report={report}
+          isLoading={reportLoading}
+          error={reportError}
+          onContinue={() => setStep('accruals')}
+        /></div>
+      )}
+
+      {showWizard && step === 'accruals' && selectedPeriodId && (
+        <AccrualsStep
+          periodId={selectedPeriodId}
+          onBack={() => setStep('preflight')}
+          onContinue={() => setStep('dispositions')}
+        />
+      )}
+
+      {showWizard && step === 'dispositions' && selectedPeriodId && (
+        <DispositionsStep
+          periodId={selectedPeriodId}
+          onBack={() => setStep('accruals')}
+          onContinue={goToPreview}
+          onNavigationBlockedChange={setNavigationBlocked}
+        />
+      )}
+
+      {showWizard && step === 'preview' && (
+        <div className="mx-auto w-full max-w-3xl"><PreviewStep
+          preview={preview}
+          isLoading={previewLoading}
+          error={previewError}
+          onBack={() => setStep('dispositions')}
+          onContinue={() => setStep('execute')}
+        /></div>
+      )}
+
+      {showWizard && step === 'execute' && report && (
+        <div className="mx-auto w-full max-w-3xl"><ExecuteStep
+          periodName={report.period.name}
+          isRunning={executing}
+          error={executeError}
+          bolagsskattMissing={preview?.bolagsskattMissing ?? false}
+          onBack={() => setStep('preview')}
+          onExecute={executeYearEnd}
+        /></div>
+      )}
+
+      {step === 'result' && result && (
+        <div className="mx-auto w-full max-w-3xl"><ResultStep result={result} /></div>
+      )}
     </div>
   )
 }

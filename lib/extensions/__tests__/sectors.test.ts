@@ -1,4 +1,4 @@
-import { resolve, join, dirname } from 'path'
+import { resolve, join } from 'path'
 import { readdirSync, readFileSync } from 'fs'
 
 /**
@@ -48,8 +48,8 @@ describe('sectors registry', () => {
     expect(SECTORS.length).toBe(1)
   })
 
-  it('should have 8 total extensions', () => {
-    expect(getAllExtensions().length).toBe(8)
+  it('should have 18 total extensions', () => {
+    expect(getAllExtensions().length).toBe(18)
   })
 
   it('should have unique slugs within each sector', () => {
@@ -74,15 +74,16 @@ describe('sectors registry', () => {
   })
 
   it('getSector returns undefined for unknown slug', () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const sector = getSector('invalid' as any)
     expect(sector).toBeUndefined()
   })
 
   it('getExtensionDefinition returns correct extension', () => {
-    const ext = getExtensionDefinition('general', 'ai-chat')
+    const ext = getExtensionDefinition('general', 'mcp-server')
     expect(ext).toBeDefined()
-    expect(ext!.slug).toBe('ai-chat')
-    expect(ext!.name).toBe('AI-assistent')
+    expect(ext!.slug).toBe('mcp-server')
+    expect(ext!.name).toBe('MCP-server (API)')
     expect(ext!.sector).toBe('general')
   })
 
@@ -93,7 +94,7 @@ describe('sectors registry', () => {
 
   it('getExtensionsBySector returns extensions for a sector', () => {
     const extensions = getExtensionsBySector('general')
-    expect(extensions.length).toBe(8)
+    expect(extensions.length).toBe(18)
   })
 
   it('all extensions have required fields', () => {

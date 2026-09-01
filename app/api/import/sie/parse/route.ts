@@ -1,4 +1,3 @@
-import { createClient } from '@/lib/supabase/server'
 import { NextResponse } from 'next/server'
 import {
   parseSIEFile,
@@ -7,122 +6,170 @@ import {
   decodeBuffer,
   calculateFileHash,
 } from '@/lib/import/sie-parser'
-import { suggestMappings, getMappingStats } from '@/lib/import/account-mapper'
-import { generateImportPreview, checkDuplicateImport } from '@/lib/import/sie-import'
+import { suggestMappings, getMappingStats, isSystemAccount } from '@/lib/import/account-mapper'
+import { scanSieForCp1252Artifacts, formatSieArtifactWarning } from '@/lib/import/sie-artifact-scan'
+import { generateImportPreview, checkDuplicateImport, checkDuplicatePeriodImport } from '@/lib/import/sie-import'
 import { BAS_REFERENCE } from '@/lib/bookkeeping/bas-data'
+import { withRouteContext } from '@/lib/api/with-route-context'
+import { errorResponseFromCode } from '@/lib/errors/get-structured-error'
 import type { SIEAccountMappingRecord } from '@/lib/import/types'
+import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 
 /**
  * POST /api/import/sie/parse
- * Parse an uploaded SIE file and return preview data
+ * Parse an uploaded SIE file and return preview data.
  */
-export async function POST(request: Request) {
-  const supabase = await createClient()
+export const POST = withRouteContext(
+  'sie_import.parse',
+  async (request, ctx) => {
+    const { supabase, companyId, log, requestId } = ctx
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser()
-
-  if (!user) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  }
-
-  try {
-    // Get form data with file
     const formData = await request.formData()
     const file = formData.get('file') as File | null
 
     if (!file) {
-      return NextResponse.json({ error: 'No file provided' }, { status: 400 })
+      return errorResponseFromCode('SIE_PARSE_NO_FILE', log, { requestId })
     }
 
-    // Validate file type
     const filename = file.name.toLowerCase()
     if (!filename.endsWith('.sie') && !filename.endsWith('.se')) {
-      return NextResponse.json(
-        { error: 'Invalid file type. Please upload a .sie file' },
-        { status: 400 }
+      return errorResponseFromCode('SIE_PARSE_INVALID_TYPE', log, {
+        requestId,
+        details: { filename: file.name },
+      })
+    }
+
+    const MAX_FILE_SIZE = 50 * 1024 * 1024
+    if (file.size > MAX_FILE_SIZE) {
+      return errorResponseFromCode('SIE_PARSE_FILE_TOO_LARGE', log, {
+        requestId,
+        details: { sizeMb: +(file.size / 1024 / 1024).toFixed(1) },
+      })
+    }
+
+    if (file.size === 0) {
+      return errorResponseFromCode('SIE_PARSE_EMPTY', log, { requestId })
+    }
+
+    const opLog = log.child({ filename: file.name, sizeBytes: file.size })
+
+    try {
+      const arrayBuffer = await file.arrayBuffer()
+      const encoding = detectEncoding(arrayBuffer)
+      const content = decodeBuffer(arrayBuffer, encoding)
+
+      const duplicate = await checkDuplicateImport(supabase, companyId!, content)
+      if (duplicate) {
+        return errorResponseFromCode('SIE_DUPLICATE_FILE', opLog, {
+          requestId,
+          details: {
+            importId: duplicate.id,
+            importedAt: duplicate.imported_at,
+          },
+        })
+      }
+
+      const parsed = parseSIEFile(content)
+
+      // Mojibake tripwire (warn, never block): CP437 bytes decoded as
+      // windows-1252 somewhere upstream leave C1 specials mid-word in account
+      // names and voucher texts. Surface it as a parse-issue warning, the
+      // preview's existing warnings card, so the user can abort before import.
+      const artifactScan = scanSieForCp1252Artifacts(parsed)
+      if (artifactScan.flagged) {
+        const contentLines = content.split(/\r?\n/)
+        const firstSample = artifactScan.samples[0]
+        const sampleLine = firstSample
+          ? contentLines.findIndex((l) => l.includes(firstSample))
+          : -1
+        parsed.issues.push({
+          severity: 'warning',
+          line: sampleLine >= 0 ? sampleLine + 1 : 1,
+          message: formatSieArtifactWarning(artifactScan),
+        })
+        opLog.warn('sie parse: CP1252 mojibake artifacts in decoded content', {
+          encoding,
+          artifactCount: artifactScan.artifactCount,
+          samples: artifactScan.samples,
+        })
+      }
+
+      if (parsed.stats.fiscalYearStart && parsed.stats.fiscalYearEnd) {
+        const periodDuplicate = await checkDuplicatePeriodImport(
+          supabase,
+          companyId!,
+          parsed.stats.fiscalYearStart,
+          parsed.stats.fiscalYearEnd,
+        )
+        if (periodDuplicate) {
+          return errorResponseFromCode('SIE_DUPLICATE_PERIOD', opLog, {
+            requestId,
+            details: {
+              importId: periodDuplicate.id,
+              fiscalYearStart: periodDuplicate.fiscal_year_start,
+              fiscalYearEnd: periodDuplicate.fiscal_year_end,
+              importedAt: periodDuplicate.imported_at,
+            },
+          })
+        }
+      }
+
+      const validation = validateSIEFile(parsed)
+
+      if (!validation.valid) {
+        return errorResponseFromCode('SIE_PARSE_VALIDATION_FAILED', opLog, {
+          requestId,
+          details: { errors: validation.errors, warnings: validation.warnings },
+        })
+      }
+
+      const excludedSystemAccounts = parsed.accounts
+        .filter((a) => isSystemAccount(a.number))
+        .map((a) => ({ number: a.number, name: a.name }))
+      const bookkeepingAccounts = parsed.accounts.filter((a) => !isSystemAccount(a.number))
+
+      const { data: storedMappings } = await supabase
+        .from('sie_account_mappings')
+        .select('*')
+        .eq('company_id', companyId)
+
+      const mappings = suggestMappings(
+        bookkeepingAccounts,
+        BAS_REFERENCE,
+        (storedMappings as SIEAccountMappingRecord[]) || undefined,
       )
-    }
 
-    // Read file as ArrayBuffer for encoding detection
-    const arrayBuffer = await file.arrayBuffer()
-    const encoding = detectEncoding(arrayBuffer)
+      const preview = generateImportPreview(parsed, mappings)
+      preview.excludedSystemAccounts = excludedSystemAccounts
+      preview.accountCount = bookkeepingAccounts.length
 
-    // Decode to string
-    const content = decodeBuffer(arrayBuffer, encoding)
+      const fileHash = await calculateFileHash(content)
 
-    // Check for duplicate import
-    const duplicate = await checkDuplicateImport(supabase, user.id, content)
-    if (duplicate) {
       return NextResponse.json({
-        error: 'duplicate',
-        message: `This file has already been imported on ${new Date(duplicate.imported_at!).toLocaleDateString('sv-SE')}`,
-        importId: duplicate.id,
-      }, { status: 409 })
+        success: true,
+        encoding,
+        fileHash,
+        parsed: {
+          header: parsed.header,
+          accounts: parsed.accounts,
+          stats: parsed.stats,
+          issues: parsed.issues,
+        },
+        mappings,
+        mappingStats: getMappingStats(mappings),
+        preview,
+        validation: {
+          valid: validation.valid,
+          errors: validation.errors,
+          warnings: validation.warnings,
+        },
+      })
+    } catch (err) {
+      opLog.error('sie parse failed', err as Error)
+      return errorResponseFromCode('SIE_PARSE_FAILED', opLog, {
+        requestId,
+        details: { reason: err instanceof Error ? getUserErrorMessage(err) : 'unknown' },
+      })
     }
-
-    // Parse the SIE file
-    const parsed = parseSIEFile(content)
-
-    // Validate the parsed data
-    const validation = validateSIEFile(parsed)
-
-    // If there are critical errors, return them
-    if (!validation.valid) {
-      return NextResponse.json({
-        error: 'validation',
-        message: 'SIE file has validation errors',
-        errors: validation.errors,
-        warnings: validation.warnings,
-      }, { status: 400 })
-    }
-
-    // Fetch stored mappings from database
-    const { data: storedMappings } = await supabase
-      .from('sie_account_mappings')
-      .select('*')
-      .eq('user_id', user.id)
-
-    // Match against the full BAS reference (1,276 accounts) instead of only
-    // the user's active chart (~40 accounts). Accounts that match will be
-    // auto-activated during the execute step.
-    const mappings = suggestMappings(
-      parsed.accounts,
-      BAS_REFERENCE,
-      (storedMappings as SIEAccountMappingRecord[]) || undefined
-    )
-
-    // Generate preview
-    const preview = generateImportPreview(parsed, mappings)
-
-    // Calculate file hash for storage
-    const fileHash = await calculateFileHash(content)
-
-    return NextResponse.json({
-      success: true,
-      encoding,
-      fileHash,
-      parsed: {
-        header: parsed.header,
-        accounts: parsed.accounts,
-        stats: parsed.stats,
-        issues: parsed.issues,
-      },
-      mappings,
-      mappingStats: getMappingStats(mappings),
-      preview,
-      validation: {
-        valid: validation.valid,
-        errors: validation.errors,
-        warnings: validation.warnings,
-      },
-    })
-  } catch (error) {
-    console.error('SIE parse error:', error)
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to parse SIE file' },
-      { status: 500 }
-    )
-  }
-}
+  },
+)

@@ -1,6 +1,6 @@
 ---
 name: erp-api-route
-description: "Generate Next.js 16 API routes for erp-base with correct auth guards, Supabase client usage, event emission, journal entry creation, and error handling. Use when creating new API endpoints in app/api/. Handles the Next.js 16 async params pattern, ensureInitialized() for events, non-blocking journal entry wrapping, and defense-in-depth user_id filtering."
+description: "Generate Next.js 16 API routes for Accounted with correct auth guards, Supabase client usage, event emission, journal entry creation, and error handling. Use when creating new API endpoints in app/api/. Handles the Next.js 16 async params pattern, ensureInitialized() for events, non-blocking journal entry wrapping, and defense-in-depth user_id filtering."
 ---
 
 # ERP API Route Generator
@@ -41,7 +41,7 @@ Add at module level (outside the handler):
 import { eventBus } from '@/lib/events/bus'
 import { ensureInitialized } from '@/lib/init'
 
-ensureInitialized()  // MUST be module-level — loads extensions
+ensureInitialized()  // MUST be module-level: loads extensions
 ```
 
 Then emit after successful operations:
@@ -52,7 +52,7 @@ await eventBus.emit('invoice.created', { invoice: result, userId: user.id })
 
 ## Dynamic Route Params (Next.js 16)
 
-Params are a Promise — must await:
+Params are a Promise; must await:
 
 ```typescript
 export async function POST(
@@ -64,9 +64,9 @@ export async function POST(
 }
 ```
 
-## Non-Blocking Journal Entry Creation
+## Supplementary Journal Entry Creation (Non-Blocking)
 
-Journal entry failures must never block the business operation:
+When the journal entry is a side effect of the primary operation (e.g., categorizing a transaction), failures must not block:
 
 ```typescript
 try {
@@ -78,7 +78,24 @@ try {
   }
 } catch (err) {
   console.error('Failed to create journal entry:', err)
-  // Continue — don't fail the request
+  // Continue: don't fail the request
+}
+```
+
+## Payment Journal Entry Creation (Blocking)
+
+When the journal entry IS the accounting record (mark-paid, mark-sent for cash method), GL failure must block the operation. Without the GL entry, AP/AR diverges from GL:
+
+```typescript
+try {
+  const journalEntry = await createPaymentJournalEntry(...)
+  if (journalEntry) journalEntryId = journalEntry.id
+} catch (err) {
+  console.error('Failed to create payment journal entry:', err)
+  return NextResponse.json(
+    { error: 'Kunde inte bokföra betalningen' },
+    { status: 500 }
+  )
 }
 ```
 
@@ -109,9 +126,9 @@ if (!data) {
 
 ## Common Mistakes
 
-1. Forgetting `ensureInitialized()` on routes that emit events — events silently won't fire
-2. Using `params.id` instead of `(await params).id` — Next.js 16 breaking change
-3. Missing `user_id` filter on queries — relies solely on RLS
-4. Blocking on journal entry failure — must wrap in try/catch
-5. Returning `{ message }` instead of `{ error }` on failure — inconsistent with codebase
-6. Forgetting `await` on `createClient()` — it's async in server context
+1. Forgetting `ensureInitialized()` on routes that emit events: events silently won't fire
+2. Using `params.id` instead of `(await params).id`: Next.js 16 breaking change
+3. Missing `user_id` filter on queries: relies solely on RLS
+4. Blocking on supplementary journal entry failure: must wrap in try/catch (but payment entries MUST block, see above)
+5. Returning `{ message }` instead of `{ error }` on failure: inconsistent with codebase
+6. Forgetting `await` on `createClient()`: it's async in server context

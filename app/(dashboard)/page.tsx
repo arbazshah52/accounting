@@ -1,285 +1,190 @@
-import { createClient } from '@/lib/supabase/server'
+import { Suspense } from 'react'
 import { redirect } from 'next/navigation'
+import { cookies } from 'next/headers'
 import DashboardContent from '@/components/dashboard/DashboardContent'
-import type { Deadline, ReceiptQueueSummary, OnboardingProgress } from '@/types'
+import { ChecklistSkeleton, PanesSkeleton } from '@/components/dashboard/HemSkeletons'
+import { COMPANY_PICKED_COOKIE } from '@/lib/company/context'
+import { isCockpitLandingRole } from '@/lib/company/home-domain'
+import { OAUTH_MCP_KEY_NAME } from '@/lib/auth/api-keys'
+import { claudeStepDone } from '@/lib/onboarding/checklist'
+import { createServiceClient } from '@/lib/supabase/server'
+import {
+  getDashboardAuthContext,
+  getDashboardCompanyId,
+  getDashboardSettings,
+  getDashboardTeamMemberships,
+  getResolvedDashboardAgentProfile,
+} from './request-context'
+import { HemChecklistSection, HemNoticesSection, HemPanesSection } from './hem-sections'
 
 export const dynamic = 'force-dynamic'
 
-export default async function DashboardPage() {
-  const supabase = await createClient()
+// Home route = Hem (concept scene 14): greeting + Att göra + Fortsätt.
+// The KPI/revenue/deadline widgets left the page (founder direction,
+// dev_docs/last_session_resume.md §8), which also pruned their fetches:
+// the journal-line YTD aggregation, unpaid-invoice totals and deadline
+// queries are gone and the page got faster.
+//
+// Streaming: the page itself awaits only what the greeting shell and the
+// redirects need (settings, profile, agent profile, the Skatteverket flag).
+// The notice line, the setup checklist and the Att göra + Fortsätt panes are
+// async server components behind their own <Suspense> (hem-sections.tsx),
+// so ~30 queries fill three blocks in as they land instead of holding the
+// whole page behind the slowest one. RSC streaming applies to client
+// navigations too, not only hard loads.
 
-  const { data: { user } } = await supabase.auth.getUser()
+export default async function DashboardPage() {
+  const [{ supabase, user }, companyId] = await Promise.all([
+    getDashboardAuthContext(),
+    getDashboardCompanyId(),
+  ])
 
   if (!user) {
     redirect('/login')
   }
 
-  // Fetch profile for name
-  const { data: profile } = await supabase
-    .from('profiles')
-    .select('full_name')
-    .eq('id', user.id)
-    .single()
-
-  const firstName = profile?.full_name?.split(' ')[0] || null
-
-  // Fetch company settings
-  const { data: settings } = await supabase
-    .from('company_settings')
-    .select('*')
-    .eq('user_id', user.id)
-    .single()
-
-  // ── EF / AB dashboard ──────────────────────────────────────────────
-  // Fetch onboarding progress for new user checklist
-  const { count: customerCount } = await supabase
-    .from('customers')
-    .select('*', { count: 'exact', head: true })
-    .eq('user_id', user.id)
-
-  const { count: invoiceCount } = await supabase
-    .from('invoices')
-    .select('*', { count: 'exact', head: true })
-    .eq('user_id', user.id)
-
-  const { count: receiptCount } = await supabase
-    .from('receipts')
-    .select('*', { count: 'exact', head: true })
-    .eq('user_id', user.id)
-
-  const { count: transactionCount } = await supabase
-    .from('transactions')
-    .select('*', { count: 'exact', head: true })
-    .eq('user_id', user.id)
-
-  const onboardingProgress: OnboardingProgress = {
-    hasCustomers: (customerCount || 0) > 0,
-    hasInvoices: (invoiceCount || 0) > 0,
-    hasReceipts: (receiptCount || 0) > 0,
-    hasBankConnected: (transactionCount || 0) > 0,
+  if (!companyId) {
+    redirect('/onboarding')
   }
 
-  // Fetch current year date boundaries
-  const startOfYearStr = new Date(new Date().getFullYear(), 0, 1).toISOString().split('T')[0]
-  const startOfMonthStr = new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().split('T')[0]
-
-  // Fetch posted journal entry lines for revenue/expense accounts (classes 3-7)
-  const { data: journalLines } = await supabase
-    .from('journal_entry_lines')
-    .select('account_number, debit_amount, credit_amount, journal_entry:journal_entries!inner(entry_date, status)')
-    .eq('journal_entry.status', 'posted')
-    .gte('journal_entry.entry_date', startOfYearStr)
-
-  // Calculate totals from journal entry lines using account classes
-  const calculateTotals = (lines: typeof journalLines, fromDate: string) => {
-    const filtered = (lines || []).filter((l) => {
-      const entry = l.journal_entry as unknown as { entry_date: string; status: string }
-      return entry.entry_date >= fromDate
-    })
-
-    let revenue = 0
-    let expenses = 0
-
-    for (const line of filtered) {
-      const acct = line.account_number
-      if (acct.startsWith('3')) {
-        // Revenue: class 3 — credit-normal accounts
-        revenue += Math.round(((line.credit_amount || 0) - (line.debit_amount || 0)) * 100) / 100
-      } else if (acct.startsWith('4') || acct.startsWith('5') || acct.startsWith('6') || acct.startsWith('7')) {
-        // Expenses: classes 4-7 — debit-normal accounts
-        expenses += Math.round(((line.debit_amount || 0) - (line.credit_amount || 0)) * 100) / 100
-      }
-    }
-
-    revenue = Math.round(revenue * 100) / 100
-    expenses = Math.round(expenses * 100) / 100
-
-    return { income: revenue, expenses, net: Math.round((revenue - expenses) * 100) / 100 }
-  }
-
-  const ytdTotals = calculateTotals(journalLines, startOfYearStr)
-  const mtdTotals = calculateTotals(journalLines, startOfMonthStr)
-
-  // Fetch uncategorized transaction counts (still useful for the alert)
-  const { data: transactions } = await supabase
-    .from('transactions')
-    .select('amount, amount_sek, is_business')
-    .eq('user_id', user.id)
-    .gte('date', startOfYearStr)
-
-  const uncategorizedTxns = (transactions || []).filter(
-    (t) => t.is_business === null
-  )
-  const uncategorizedCount = uncategorizedTxns.length
-  const uncategorizedIncome = uncategorizedTxns
-    .filter((t) => t.amount > 0)
-    .reduce((sum, t) => sum + Number(t.amount_sek || t.amount), 0)
-  const uncategorizedExpenses = uncategorizedTxns
-    .filter((t) => t.amount < 0)
-    .reduce((sum, t) => sum + Math.abs(Number(t.amount_sek || t.amount)), 0)
-
-  // Fetch unpaid invoices with VAT amounts
-  const { data: unpaidInvoices } = await supabase
-    .from('invoices')
-    .select('total, total_sek, vat_amount, vat_amount_sek, status')
-    .eq('user_id', user.id)
-    .in('status', ['sent', 'overdue'])
-
-  const unpaidTotal = (unpaidInvoices || []).reduce(
-    (sum, inv) => sum + Number(inv.total_sek || inv.total),
-    0
-  )
-
-  // Calculate VAT from unpaid invoices (this is VAT we've invoiced but not yet received)
-  const unpaidVatTotal = (unpaidInvoices || []).reduce(
-    (sum, inv) => sum + Number(inv.vat_amount_sek || inv.vat_amount || 0),
-    0
-  )
-
-  const overdueCount = (unpaidInvoices || []).filter(
-    (inv) => inv.status === 'overdue'
-  ).length
-
-  // Fetch bank balance (if connected)
-  const { data: bankConnections } = await supabase
-    .from('bank_connections')
-    .select('accounts, status')
-    .eq('user_id', user.id)
-    .eq('status', 'active')
-    .limit(1)
-
-  let bankBalance: number | null = null
-  if (bankConnections && bankConnections.length > 0) {
-    const accounts = bankConnections[0].accounts as { balance: number }[] | null
-    if (accounts && accounts.length > 0) {
-      bankBalance = accounts.reduce((sum, acc) => sum + (acc.balance || 0), 0)
+  // Byrå landing: byrå owners/admins home to the cockpit, not to an
+  // auto-resolved client company. Role-gated 2026-08-27 (superseding the
+  // 2026-08-05 all-members widening): plain members land like regular users
+  // and open the cockpit from the nav when they want it; the middleware's
+  // zero-company steer stays ungated since a member with no client companies
+  // has nowhere else to land. companyId above can be the middleware's
+  // fallback (which it also writes back to user_preferences, so the DB can't
+  // tell picked from auto-picked); the session cookie stamped by
+  // setActiveCompany is the explicit-choice signal. Once they enter a client
+  // this session, "/" is that company's Hem again. Memberships are
+  // request-cached and shared with the layout.
+  const [cookieStore, teamMemberships] = await Promise.all([
+    cookies(),
+    getDashboardTeamMemberships(),
+  ])
+  if (!cookieStore.has(COMPANY_PICKED_COOKIE)) {
+    if (
+      teamMemberships.some(
+        (m) => m.teams?.kind === 'byra' && isCockpitLandingRole(m.role),
+      )
+    ) {
+      redirect('/byra')
     }
   }
 
-  // Fetch upcoming deadlines (next 7 days + overdue)
-  const today = new Date().toISOString().split('T')[0]
-  const nextWeek = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
+  const now = new Date()
 
-  const { data: deadlines } = await supabase
-    .from('deadlines')
-    .select('*, customer:customers(id, name)')
-    .eq('user_id', user.id)
-    .eq('is_completed', false)
-    .or(`due_date.lt.${today},due_date.lte.${nextWeek}`)
-    .order('due_date', { ascending: true })
+  // Service role for the OAuth-key count below: api_keys' SELECT policy is
+  // company_id IN user_company_ids() (20260330130000), so through the user
+  // client a key minted companyless (company_id NULL, the connect-before-
+  // signup flow) or bound to a company the user has since archived or left is
+  // invisible, and the step would stay open for exactly the user who just
+  // connected. The query filters on user_id explicitly, so no other user's
+  // rows are reachable.
+  const serviceClient = await createServiceClient()
 
-  // Fetch receipt queue summary
-  const { count: pendingReviewCount } = await supabase
-    .from('receipts')
-    .select('*', { count: 'exact', head: true })
-    .eq('user_id', user.id)
-    .eq('status', 'extracted')
+  const [
+    settingsRes,
+    { data: profile },
+    agentProfile,
+    { count: skatteverketTokenCount },
+    { count: oauthKeyCount, error: oauthKeyError },
+  ] =
+    await Promise.all([
+      getDashboardSettings(),
+      // First name for the greeting.
+      supabase.from('profiles').select('full_name').eq('id', user.id).maybeSingle(),
+      getResolvedDashboardAgentProfile(),
+      // The Skatteverket promo below the panes needs this flag in the shell;
+      // the checklist section reads it again for its own step (cheap head count).
+      supabase.from('skatteverket_tokens').select('*', { count: 'exact', head: true }).eq('user_id', user.id).eq('company_id', companyId),
+      // The checklist's "Anslut till Claude" step is done when the MCP OAuth
+      // token route has minted a key for this user (claudeStepDone). Keyed on
+      // the user, not the company: the Claude connection follows the person,
+      // and the key's company_id is whatever was active at sign-in (or null
+      // for a companyless signup), so a company filter would miss real
+      // connections. Revoked rows do not count.
+      serviceClient
+        .from('api_keys')
+        .select('*', { count: 'exact', head: true })
+        .eq('user_id', user.id)
+        .eq('name', OAUTH_MCP_KEY_NAME)
+        .is('revoked_at', null),
+    ])
 
-  const { count: unmatchedReceiptsCount } = await supabase
-    .from('receipts')
-    .select('*', { count: 'exact', head: true })
-    .eq('user_id', user.id)
-    .eq('status', 'confirmed')
-    .is('matched_transaction_id', null)
+  // A FAILED settings read must not masquerade as "onboarding not done":
+  // that sent fully onboarded users back to the wizard on a transient query
+  // failure (issue #1053). Throw to the error boundary (retryable) and only
+  // redirect on a genuinely incomplete or missing settings row.
+  const { data: settings, error: settingsError } = settingsRes
+  if (settingsError) {
+    throw new Error(`company_settings fetch failed: ${settingsError.message}`)
+  }
+  // Same rule for the OAuth-key count: a failed query answers count null,
+  // which claudeStepDone would read as "never connected" and re-open the
+  // Claude step for a connected user. Surface it instead of guessing.
+  if (oauthKeyError) {
+    throw new Error(`api_keys count failed: ${oauthKeyError.message}`)
+  }
 
-  const { count: unmatchedTransactionsCount } = await supabase
-    .from('transactions')
-    .select('*', { count: 'exact', head: true })
-    .eq('user_id', user.id)
-    .lt('amount', 0)
-    .is('receipt_id', null)
-
-  // Count journal entries missing underlag (documents)
-  // Source types that require supporting documents
-  const needsDocSourceTypes = [
-    'manual',
-    'bank_transaction',
-    'supplier_invoice_registered',
-    'supplier_invoice_paid',
-    'supplier_invoice_cash_payment',
-    'import',
-  ]
-
-  const { count: postedEntriesCount } = await supabase
-    .from('journal_entries')
-    .select('*', { count: 'exact', head: true })
-    .eq('user_id', user.id)
-    .eq('status', 'posted')
-    .in('source_type', needsDocSourceTypes)
-
-  const { data: entriesWithDocs } = await supabase
-    .from('document_attachments')
-    .select('journal_entry_id')
-    .eq('user_id', user.id)
-    .eq('is_current_version', true)
-    .not('journal_entry_id', 'is', null)
-
-  const uniqueEntriesWithDocs = new Set(
-    (entriesWithDocs || []).map((d) => d.journal_entry_id)
-  ).size
-
-  const missingUnderlagCount = Math.max(0, (postedEntriesCount || 0) - uniqueEntriesWithDocs)
-
-  // Calculate receipt streak
-  const { data: recentReceiptActivity } = await supabase
-    .from('receipts')
-    .select('created_at')
-    .eq('user_id', user.id)
-    .eq('status', 'confirmed')
-    .order('created_at', { ascending: false })
-    .limit(30)
-
-  let streakCount = 0
-  if (recentReceiptActivity && recentReceiptActivity.length > 0) {
-    const todayDate = new Date()
-    todayDate.setHours(0, 0, 0, 0)
-
-    const activityDates = new Set(
-      recentReceiptActivity.map((r) => new Date(r.created_at).toISOString().split('T')[0])
-    )
-
-    let checkDate = new Date(todayDate)
-    while (activityDates.has(checkDate.toISOString().split('T')[0])) {
-      streakCount++
-      checkDate.setDate(checkDate.getDate() - 1)
+  // If onboarding is not complete, redirect to onboarding. Exception: a byrå
+  // member who did NOT explicitly pick this company this session goes to the
+  // cockpit instead. The auto-resolved company can be onboarding-incomplete
+  // through no action of theirs (a client mid migration-reset repoints every
+  // member's active_company_id), and the first-run wizard is a dead end for
+  // role 'member': WL-15 refuses client creation and the shell has no nav.
+  // Before the owner/admin landing gate the /byra bounce above shielded every
+  // byrå member from this path; this keeps that shield without the gate.
+  if (!settings?.onboarding_complete) {
+    if (
+      !cookieStore.has(COMPANY_PICKED_COOKIE) &&
+      teamMemberships.some((m) => m.teams?.kind === 'byra')
+    ) {
+      redirect('/byra')
     }
+    redirect('/onboarding')
   }
 
-  const receiptQueue: ReceiptQueueSummary = {
-    unmatched_receipts_count: unmatchedReceiptsCount || 0,
-    unmatched_transactions_count: unmatchedTransactionsCount || 0,
-    pending_review_count: pendingReviewCount || 0,
-    streak_count: streakCount,
+  const agentBuilt = Boolean(agentProfile?.verified_at)
+  const hasMcpKey = claudeStepDone({ oauthKeyCount })
+  const userFirstName = profile?.full_name?.trim().split(/\s+/)[0] ?? null
+  const initialSetup = {
+    path: settings.initial_setup_path ?? null,
+    completedAt: settings.initial_setup_completed_at ?? null,
+    dismissedAt: settings.initial_setup_dismissed_at ?? null,
   }
-
-  // Fetch enabled extension toggles
-  const { data: enabledToggles } = await supabase
-    .from('extension_toggles')
-    .select('sector_slug, extension_slug')
-    .eq('user_id', user.id)
-    .eq('enabled', true)
+  const setupOpen = !settings.initial_setup_completed_at && !settings.initial_setup_dismissed_at
 
   return (
     <DashboardContent
-      firstName={firstName}
-      settings={settings}
-      summary={{
-        ytd: ytdTotals,
-        mtd: mtdTotals,
-        uncategorizedCount,
-        uncategorizedIncome,
-        uncategorizedExpenses,
-        unpaidInvoicesCount: (unpaidInvoices || []).length,
-        unpaidInvoicesTotal: unpaidTotal,
-        unpaidVatTotal,
-        overdueInvoicesCount: overdueCount,
-        bankBalance,
-        deadlines: (deadlines || []) as Deadline[],
-        receiptQueue,
-        missingUnderlagCount,
-      }}
-      onboardingProgress={onboardingProgress}
-      enabledExtensions={enabledToggles || []}
+      companyId={companyId}
+      agentBuilt={agentBuilt}
+      userFirstName={userFirstName}
+      initialSetup={initialSetup}
+      hasSkatteverketConnected={(skatteverketTokenCount || 0) > 0}
+      notices={
+        <Suspense fallback={null}>
+          <HemNoticesSection companyId={companyId} userId={user.id} now={now} />
+        </Suspense>
+      }
+      checklist={
+        <Suspense fallback={<ChecklistSkeleton />}>
+          <HemChecklistSection
+            companyId={companyId}
+            userId={user.id}
+            now={now}
+            initialSetup={initialSetup}
+            hasMcpKey={hasMcpKey}
+            vatRegistered={settings.vat_registered}
+            momsPeriod={settings.moms_period ?? null}
+          />
+        </Suspense>
+      }
+      panes={
+        <Suspense fallback={<PanesSkeleton />}>
+          <HemPanesSection companyId={companyId} now={now} setupOpen={setupOpen} />
+        </Suspense>
+      }
     />
   )
 }

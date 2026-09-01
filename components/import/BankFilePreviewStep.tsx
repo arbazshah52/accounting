@@ -1,5 +1,6 @@
 'use client'
 
+import { useTranslations } from 'next-intl'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -21,36 +22,46 @@ import {
   FileText,
 } from 'lucide-react'
 import { formatCurrency } from '@/lib/utils'
-import type { BankFileParseResult } from '@/lib/import/bank-file/types'
+import { summarizeByCurrency } from '@/lib/import/bank-file/currency-summary'
+import type { BankFileParseResult, BankFileDuplicateInfo } from '@/lib/import/bank-file/types'
 
 interface BankFilePreviewStepProps {
   parseResult: BankFileParseResult
-  existingTransactionCount: number
+  duplicateInfo?: BankFileDuplicateInfo | null
   onContinue: () => void
   onBack: () => void
 }
 
 export default function BankFilePreviewStep({
   parseResult,
-  existingTransactionCount,
+  duplicateInfo,
   onContinue,
   onBack,
 }: BankFilePreviewStepProps) {
-  const { transactions, stats, issues, date_from, date_to, format_name } = parseResult
-  const hasIssues = issues.filter((i) => i.severity === 'error').length > 0
+  const t = useTranslations('transactions')
+  const { transactions, stats, issues, date_from, date_to } = parseResult
+  const errors = issues.filter((i) => i.severity === 'error')
+  const hasIssues = errors.length > 0
   const warnings = issues.filter((i) => i.severity === 'warning')
+  // Wise/camt.053 files can mix currencies per row: the parser-level totals
+  // sum across currencies, so income/expenses are grouped per currency here.
+  const currencyTotals = summarizeByCurrency(transactions)
+  const duplicateCount = duplicateInfo?.duplicate_count ?? 0
+  // Table rows render transactions.slice(0, 50), so the slice index IS the
+  // original array index the server flagged.
+  const duplicateRowSet = new Set(duplicateInfo?.duplicate_row_indexes ?? [])
 
   return (
     <div className="space-y-6">
       {/* Summary cards */}
-      <div className="grid gap-4 md:grid-cols-4">
+      <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
         <Card>
           <CardContent className="pt-6">
             <div className="flex items-center gap-2 text-muted-foreground mb-1">
               <FileText className="h-4 w-4" />
               <span className="text-sm">Transaktioner</span>
             </div>
-            <p className="text-2xl font-bold">{stats.parsed_rows}</p>
+            <p className="text-2xl font-display tabular-nums">{stats.parsed_rows}</p>
             {stats.skipped_rows > 0 && (
               <p className="text-xs text-muted-foreground mt-1">
                 {stats.skipped_rows} rader hoppades över
@@ -66,54 +77,62 @@ export default function BankFilePreviewStep({
               <span className="text-sm">Period</span>
             </div>
             <p className="text-sm font-medium">
-              {date_from || '–'} till {date_to || '–'}
+              {date_from || '-'} till {date_to || '-'}
             </p>
           </CardContent>
         </Card>
 
         <Card>
           <CardContent className="pt-6">
-            <div className="flex items-center gap-2 text-green-600 mb-1">
+            <div className="flex items-center gap-2 text-muted-foreground mb-1">
               <TrendingUp className="h-4 w-4" />
               <span className="text-sm">Inkomster</span>
             </div>
-            <p className="text-lg font-bold text-green-600">
-              {formatCurrency(stats.total_income)}
-            </p>
+            {(currencyTotals.length ? currencyTotals : [{ currency: 'SEK', total_income: 0, total_expenses: 0 }]).map((row) => (
+              <p key={row.currency} className="text-lg font-display tabular-nums">
+                {formatCurrency(row.total_income, row.currency)}
+              </p>
+            ))}
           </CardContent>
         </Card>
 
         <Card>
           <CardContent className="pt-6">
-            <div className="flex items-center gap-2 text-red-600 mb-1">
+            <div className="flex items-center gap-2 text-muted-foreground mb-1">
               <TrendingDown className="h-4 w-4" />
               <span className="text-sm">Utgifter</span>
             </div>
-            <p className="text-lg font-bold text-red-600">
-              {formatCurrency(stats.total_expenses)}
-            </p>
+            {(currencyTotals.length ? currencyTotals : [{ currency: 'SEK', total_income: 0, total_expenses: 0 }]).map((row) => (
+              <p key={row.currency} className="text-lg font-display tabular-nums">
+                {formatCurrency(row.total_expenses, row.currency)}
+              </p>
+            ))}
           </CardContent>
         </Card>
       </div>
 
-      {/* Format and duplicate info */}
-      <div className="flex items-center gap-4">
-        <Badge variant="secondary">
-          Format: {format_name}
-        </Badge>
-        {existingTransactionCount > 0 && (
-          <Badge variant="outline" className="text-yellow-600 border-yellow-300">
-            <AlertTriangle className="mr-1 h-3 w-3" />
-            {existingTransactionCount} befintliga transaktioner i samma period
-          </Badge>
-        )}
-      </div>
+      {/* Duplicate rows already in bookkeeping: advisory, ingest skips them */}
+      {duplicateCount > 0 && (
+        <Card>
+          <CardHeader className="py-3">
+            <CardTitle className="text-sm flex items-center gap-2 text-warning">
+              <AlertTriangle className="h-4 w-4" />
+              {t('import_duplicate_rows_title', { count: duplicateCount })}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="pt-0">
+            <p className="text-xs text-muted-foreground">
+              {t('import_duplicate_rows_body')}
+            </p>
+          </CardContent>
+        </Card>
+      )}
 
       {/* Warnings */}
       {warnings.length > 0 && (
-        <Card className="border-yellow-300">
+        <Card>
           <CardHeader className="py-3">
-            <CardTitle className="text-sm flex items-center gap-2 text-yellow-600">
+            <CardTitle className="text-sm flex items-center gap-2 text-warning">
               <AlertTriangle className="h-4 w-4" />
               {warnings.length} varning{warnings.length !== 1 ? 'ar' : ''}
             </CardTitle>
@@ -144,7 +163,7 @@ export default function BankFilePreviewStep({
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <div className="rounded-md border max-h-96 overflow-y-auto">
+          <div className="rounded-lg border max-h-96 overflow-x-auto overflow-y-auto">
             <Table>
               <TableHeader>
                 <TableRow>
@@ -163,28 +182,27 @@ export default function BankFilePreviewStep({
                 {transactions.slice(0, 50).map((tx, i) => (
                   <TableRow key={i}>
                     <TableCell className="font-mono text-sm">{tx.date}</TableCell>
-                    <TableCell className="text-sm">{tx.description}</TableCell>
+                    <TableCell className="text-sm">
+                      {tx.description}
+                      {duplicateRowSet.has(i) && (
+                        <Badge variant="secondary" className="ml-2">
+                          {t('import_duplicate_row_badge')}
+                        </Badge>
+                      )}
+                    </TableCell>
                     <TableCell
-                      className={`text-right font-mono text-sm ${
-                        tx.amount >= 0 ? 'text-green-600' : 'text-red-600'
-                      }`}
+                      className="text-right font-mono text-sm"
                     >
-                      {formatCurrency(tx.amount)}
+                      {formatCurrency(tx.amount, tx.currency || 'SEK')}
                     </TableCell>
                     {transactions.some((t) => t.balance != null) && (
                       <TableCell className="text-right font-mono text-sm text-muted-foreground">
-                        {tx.balance != null ? formatCurrency(tx.balance) : '–'}
+                        {tx.balance != null ? formatCurrency(tx.balance, tx.currency || 'SEK') : '-'}
                       </TableCell>
                     )}
                     {transactions.some((t) => t.reference) && (
-                      <TableCell className="text-sm">
-                        {tx.reference ? (
-                          <Badge variant="outline" className="font-mono text-xs">
-                            {tx.reference}
-                          </Badge>
-                        ) : (
-                          '–'
-                        )}
+                      <TableCell className="font-mono text-sm text-muted-foreground">
+                        {tx.reference ? tx.reference : '-'}
                       </TableCell>
                     )}
                   </TableRow>
@@ -206,11 +224,15 @@ export default function BankFilePreviewStep({
           <CardContent className="pt-6">
             <div className="flex gap-3">
               <AlertTriangle className="h-5 w-5 text-destructive flex-shrink-0 mt-0.5" />
-              <div>
+              <div className="min-w-0 space-y-2">
                 <p className="font-medium text-destructive">Filen innehåller fel som förhindrar import</p>
-                <p className="text-sm text-muted-foreground mt-1">
-                  Kontrollera felet ovan och försök ladda upp en korrigerad fil.
-                </p>
+                <div className="max-h-32 space-y-1 overflow-y-auto">
+                  {errors.map((issue, i) => (
+                    <p key={i} className="text-xs text-muted-foreground">
+                      Rad {issue.row}: {issue.message}
+                    </p>
+                  ))}
+                </div>
               </div>
             </div>
           </CardContent>
@@ -218,12 +240,12 @@ export default function BankFilePreviewStep({
       )}
 
       {/* Navigation */}
-      <div className="flex justify-between">
-        <Button variant="outline" onClick={onBack}>
+      <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-between">
+        <Button variant="outline" className="min-h-11" onClick={onBack}>
           <ArrowLeft className="mr-2 h-4 w-4" />
           Tillbaka
         </Button>
-        <Button onClick={onContinue} disabled={hasIssues || transactions.length === 0}>
+        <Button className="min-h-11" onClick={onContinue} disabled={hasIssues || transactions.length === 0}>
           Fortsätt
           <ArrowRight className="ml-2 h-4 w-4" />
         </Button>

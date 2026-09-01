@@ -17,13 +17,13 @@ export default function KPICard({ label, value, suffix, trend, className }: KPIC
       <CardContent className="pt-6">
         <p className="text-sm text-muted-foreground">{label}</p>
         <div className="flex items-baseline gap-1 mt-1">
-          <span className="text-2xl font-semibold tracking-tight">{value}</span>
+          <span className="text-2xl font-semibold tracking-tight tabular-nums">{value}</span>
           {suffix && <span className="text-sm text-muted-foreground">{suffix}</span>}
         </div>
         {trend && (
           <p className={cn(
             'text-xs mt-1',
-            trend.value > 0 ? 'text-green-600' : trend.value < 0 ? 'text-red-600' : 'text-muted-foreground'
+            trend.value > 0 ? 'text-success' : trend.value < 0 ? 'text-destructive' : 'text-muted-foreground'
           )}>
             {trend.value > 0 ? '+' : ''}{trend.value}% {trend.label}
           </p>
